@@ -798,7 +798,14 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
         // the whole thing the user needs, and it stays selectable here.
         // Withheld on an intranet: the address it names is a public CDN the
         // host on that network cannot reach either.
-        status?.offline === true ? null : row(t('setIndexSource'), t('setIndexSourceHint'), null),
+        //
+        // Also withheld until status arrives. Before then `offline` is
+        // unknown, and these public-only rows would paint for one frame and
+        // then vanish. A caller (including the e2e lane) that waits for any
+        // one of these labels to know the card has painted would be fooled by
+        // that frame. Render nothing until the answer is known, like the
+        // channel row above does.
+        status === null || status.offline === true ? null : row(t('setIndexSource'), t('setIndexSourceHint'), null),
         status?.selfManaged === true ? row(
           // An older offer is not an update, and calling it one would have
           // the user click "更新" to go backwards. It IS what picking an
@@ -872,7 +879,7 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
         // has neither: its registry is pinned in the profile and its GitHub
         // routes are empty. Offering a choice that changes nothing reads as a
         // setting that failed to apply, so they are absent rather than inert.
-        status?.offline === true ? null : row(
+        status === null || status.offline === true ? null : row(
           t('setRegion'),
           // The hint carries the explanation of an automatic choice when
           // there is one to make, and the plain description of the selected
@@ -891,7 +898,7 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
               onClick: () => { onRegion(id) },
             }, t(REGION_LABEL[id]))),
           )),
-        status?.offline === true ? null : row(
+        status === null || status.offline === true ? null : row(
           t('setGithubProxy'),
           status?.githubProxyManaged === true
             ? t('setGithubProxyManagedHint')
