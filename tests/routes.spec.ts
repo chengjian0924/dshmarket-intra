@@ -1326,3 +1326,73 @@ describe('host recovery (#875)', () => {
     expect(res.status).toBe(400)
   })
 })
+
+describe('/dsh-market/npm-registry', () => {
+  const PATH = '/dsh-market/npm-registry'
+
+  it('saves a normalized address and reports the effective one', async () => {
+    const res = await hit(routes, PATH, post(PATH, { registry: ' http://159.1.50.180:8861/npm/ ' }))
+    expect(res.status).toBe(200)
+    expect(jsonBody(res)).toEqual({
+      ok: true,
+      npmRegistry: 'http://159.1.50.180:8861/npm',
+      npmRegistryCustom: 'http://159.1.50.180:8861/npm',
+    })
+    expect(readMarketState(dir).npmRegistry).toBe('http://159.1.50.180:8861/npm')
+  })
+
+  it('status echoes both the saved address and the effective one', async () => {
+    await hit(routes, PATH, post(PATH, { registry: 'http://npm.internal:4873' }))
+    const status = await hit(routes, '/dsh-market/status', { method: 'GET', url: '/dsh-market/status', origin: ORIGIN, host: HOST })
+    expect(status.status).toBe(200)
+    const body = jsonBody(status)
+    expect(body.npmRegistryCustom).toBe('http://npm.internal:4873')
+    expect(body.npmRegistry).toBe('http://npm.internal:4873')
+    expect(body.npmRegistryManaged).toBe(false)
+  })
+
+  it('clears the saved override with null so the profile value is inherited', async () => {
+    await hit(routes, PATH, post(PATH, { registry: 'http://npm.internal:4873' }))
+    const res = await hit(routes, PATH, post(PATH, { registry: null }))
+    expect(res.status).toBe(200)
+    expect(jsonBody(res).npmRegistryCustom).toBeNull()
+    expect(readMarketState(dir).npmRegistry).toBeUndefined()
+  })
+
+  it('refuses an address that cannot be a registry base', async () => {
+    for (const bad of ['ftp://files.internal/npm', 'http://user:pw@npm.internal/', 'npm.internal:4873', 'http://npm.internal/?x=1']) {
+      const res = await hit(routes, PATH, post(PATH, { registry: bad }))
+      expect(res.status, String(bad)).toBe(400)
+      expect(String(jsonBody(res).error)).toMatch(/registry/)
+    }
+  })
+
+  it('refuses a cross-origin write', async () => {
+    const res = await hit(routes, PATH, {
+      method: 'POST', url: PATH, origin: 'http://evil.example', host: HOST, body: { registry: 'http://x.internal' },
+    })
+    expect(res.status).toBe(403)
+  })
+
+  it('refuses a method other than POST', async () => {
+    const res = await hit(routes, PATH, { method: 'GET', url: PATH, origin: ORIGIN, host: HOST })
+    expect(res.status).toBe(405)
+    expect(res.headers.allow).toBe('POST')
+  })
+
+  it('refuses to save when DSHM_NPM_MIRROR owns the registry', async () => {
+    process.env.DSHM_NPM_MIRROR = 'http://env.internal:4873/'
+    try {
+      // Remount so boot resolves the env value, then confirm the route
+      // refuses a card write that could not win on the next boot anyway.
+      routes = mount().routes
+      const res = await hit(routes, PATH, post(PATH, { registry: 'http://card.internal:4873' }))
+      expect(res.status).toBe(409)
+      expect(String(jsonBody(res).error)).toMatch(/DSHM_NPM_MIRROR/)
+      const status = await hit(routes, '/dsh-market/status', { method: 'GET', url: '/dsh-market/status', origin: ORIGIN, host: HOST })
+      expect(jsonBody(status).npmRegistryManaged).toBe(true)
+    } finally {
+      delete process.env.DSHM_NPM_MIRROR
+    }
+  })
+})

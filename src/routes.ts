@@ -52,8 +52,8 @@ import { failureDetail, groupConflictsByOwner, installApplied, isHostPortCollisi
 import { classifyPnpmFailure } from './pnpm-compat.ts'
 import { asChannel, CHANNELS, DIST_TAG, resolveChannel, type Channel } from './channels.ts'
 import {
-  asRegion, githubProxyManaged, normalizeCatalogSource, normalizeGithubProxy, normalizeNpmRegistry, OFFLINE_DEFAULT_REGISTRY,
-  REGIONS, routesFor, setActiveRegion, setConfiguredCatalog, setConfiguredNpmRegistry, setConfiguredPlugins,
+  asRegion, githubProxyManaged, npmRegistryManaged, normalizeCatalogSource, normalizeGithubProxy, normalizeNpmRegistry,
+  OFFLINE_DEFAULT_REGISTRY, REGIONS, routesFor, setActiveRegion, setConfiguredCatalog, setConfiguredNpmRegistry, setConfiguredPlugins,
   setCustomGithubProxy, type CatalogSource, type Region,
 } from './regions.ts'
 import { resolveRegion } from './region-probe.ts'
@@ -805,9 +805,16 @@ export function mountMarketRoutes(
   // several: every later request — the catalog first — is built by appending
   // to this base. Dropping an unparseable value instead of refusing to boot is
   // deliberate; a typo should cost the operator their registry, not the market.
-  const pinnedRegistry = normalizeNpmRegistry(config.npmRegistry)
-  if (config.npmRegistry !== undefined && pinnedRegistry === null) {
-    logEvent('warn', 'region', `ignored npmRegistry "${String(config.npmRegistry)}" — it must be an http(s) base URL with no credentials, query, or fragment`)
+  //
+  // A choice saved from the settings card outranks the composition, the same
+  // way a hand-picked channel or region does: the file is a default, the card
+  // is the user's answer. `DSHM_NPM_MIRROR` still wins in routesFor() — it is
+  // the escape hatch for someone who cannot edit either the file or the card.
+  const composedRegistry = config.npmRegistry
+  const registryChoice = marketState.npmRegistry ?? composedRegistry
+  const pinnedRegistry = normalizeNpmRegistry(registryChoice)
+  if (registryChoice !== undefined && pinnedRegistry === null) {
+    logEvent('warn', 'region', `ignored npmRegistry "${String(registryChoice)}" — it must be an http(s) base URL with no credentials, query, or fragment`)
   }
   setConfiguredNpmRegistry(pinnedRegistry)
 
@@ -924,6 +931,10 @@ export function mountMarketRoutes(
     // writer that saves `marketState` whole (#435, #728).
     marketState.updateExempt = fresh.updateExempt
     marketState.githubProxy = fresh.githubProxy
+    // Same whole-state writer hazard as every field above: the npm-registry
+    // route saves this field, so a snapshot restore that changes it must be
+    // seen here or the next save would put the boot-time value back (#435).
+    marketState.npmRegistry = fresh.npmRegistry
     // A restore or an external writer can change these two too; a stale copy
     // here would put the old answer back on the next whole-state save (#435).
     marketState.settingsSection = fresh.settingsSection
@@ -4731,6 +4742,14 @@ export function mountMarketRoutes(
           githubRoutes: routesFor(region).githubRoutes,
           githubProxyCustom: marketState.githubProxy ?? null,
           githubProxyManaged: githubProxyManaged(),
+          // The npm registry the card edits: the address actually in force
+          // (composition/card/env already resolved), the value saved on the
+          // card (null while it inherits the profile), and whether an
+          // environment override owns it — in which case editing cannot win
+          // and the card says so instead of offering a button that lies.
+          npmRegistry: routesFor(region).npmRegistry,
+          npmRegistryCustom: marketState.npmRegistry ?? null,
+          npmRegistryManaged: npmRegistryManaged(),
           // Intranet mode, and what it means for this page. The client uses
           // `offline` to stop asking for things that cannot arrive — README
           // images, avatars, the comment thread — instead of rendering a
@@ -6975,6 +6994,72 @@ sendJson(response, 200, { updates })
             ? 'custom GitHub route cleared; automatic routing restored'
             : 'custom GitHub route updated')
           sendJson(response, 200, { ok: true, githubProxyCustom: wanted })
+        } catch (error) {
+          sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    }),
+
+    /**
+     * The npm registry chosen on the settings card.
+     *
+     * Applies immediately, without a restart, because every consumer goes
+     * through routesFor(): the catalog read, version lookups, the self-update
+     * spec, and the registry handed to a spawned pnpm. Three things have to
+     * move together or the card would show one registry while a request still
+     * used another — the module-level routes, the update checker's base, and
+     * the intranet fence's allowed hosts (the new registry is a host this
+     * network does serve).
+     *
+     * `registry: null` clears the saved answer so the composition's value, or
+     * the region default, is inherited again on the next boot.
+     */
+    registerRoute({
+      kind: 'exact',
+      path: '/dsh-market/npm-registry',
+      handler: async (request, response) => {
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'POST' })
+          response.end()
+          return
+        }
+        if (!sameOrigin(request)) {
+          sendJson(response, 403, { error: 'untrusted origin' })
+          return
+        }
+        // An env value wins on the next boot whatever we save here. Refuse
+        // rather than accept a choice that silently loses, and say who owns it.
+        if (npmRegistryManaged()) {
+          sendJson(response, 409, { error: 'npm registry is managed by DSHM_NPM_MIRROR' })
+          return
+        }
+        try {
+          const body = (await readJsonBody(request)) as { registry?: unknown }
+          const wanted = body.registry === null ? null : normalizeNpmRegistry(body.registry)
+          if (body.registry !== null && wanted === null) {
+            sendJson(response, 400, {
+              error: 'registry must be an http(s) base URL — for example http://npm.internal:4873/ — with no credentials, query, or fragment',
+            })
+            return
+          }
+          setConfiguredNpmRegistry(wanted)
+          marketState.npmRegistry = wanted ?? undefined
+          writeMarketState(activeProfileDir, marketState)
+          // Rebuild the intranet fence around the new registry: its host must
+          // stay reachable, or the very next catalog load is blocked by the
+          // old allow-list. The catalog host is preserved unchanged.
+          setOfflineMode(config.offline === true, [
+            ...(wanted === null ? [] : [new URL(wanted).hostname]),
+            ...(pinnedCatalog?.kind === 'url' ? [new URL(pinnedCatalog.url).hostname] : []),
+          ])
+          const effective = routesFor(region).npmRegistry
+          setUpdateRegistry(effective)
+          forgetCatalog()
+          invalidateUpdates()
+          logEvent('info', 'region', wanted === null
+            ? 'npm registry cleared; profile value restored'
+            : `npm registry saved: ${wanted}`)
+          sendJson(response, 200, { ok: true, npmRegistry: effective, npmRegistryCustom: wanted })
         } catch (error) {
           sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) })
         }

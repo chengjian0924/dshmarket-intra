@@ -11,7 +11,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   activeRegion, asRegion, catalogSourcesFor, DEFAULT_NPM_REGISTRY, githubRoutesFor, normalizeNpmRegistry,
-  REGIONS, rememberGithubRoute, resetGithubRoutePreferences, routesFor, setActiveRegion,
+  npmRegistryManaged, REGIONS, rememberGithubRoute, resetGithubRoutePreferences, routesFor, setActiveRegion,
   setConfiguredNpmRegistry, setCustomGithubProxy, throughProxy,
 } from '../src/regions.ts'
 import { codeloadAllowBuildsKey, codeloadTarball, githubCommitOfTarget, gitAllowBuildsKey, githubRepoOfRemote, pinnedAllowBuildsKeys, pinnedGitAllowBuildsKey, repoOfTarget } from '../src/sources.ts'
@@ -251,6 +251,21 @@ describe('normalizeNpmRegistry', () => {
     expect(normalizeNpmRegistry('')).toBeNull()
     expect(normalizeNpmRegistry(undefined)).toBeNull()
     expect(normalizeNpmRegistry({ registry: 'http://127.0.0.1:4873' })).toBeNull()
+  })
+
+  it('lets the environment outrank even a registry saved on the card', () => {
+    // The card writes the same module-level slot as the composition; the env
+    // override must still win so an operator can recover without editing
+    // either the profile file or the (now read-only) card.
+    setConfiguredNpmRegistry('http://card.internal:4873')
+    try {
+      expect(routesFor('global', { DSHM_NPM_MIRROR: 'http://env.internal:4873/' }).npmRegistry)
+        .toBe('http://env.internal:4873')
+      expect(npmRegistryManaged({ DSHM_NPM_MIRROR: 'http://env.internal:4873/' })).toBe(true)
+      expect(npmRegistryManaged({})).toBe(false)
+    } finally {
+      setConfiguredNpmRegistry(null)
+    }
   })
 
   it('leaves the region table in charge when the configured value is unusable', () => {

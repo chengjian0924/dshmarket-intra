@@ -30,10 +30,13 @@ function stubFetch(options: {
   region?: string; regionAuto?: boolean; regionError?: string; githubProxy?: string | null
   githubProxyCustom?: string | null; githubProxyManaged?: boolean; githubProxyError?: string
   buildEnv?: Record<string, string>; buildEnvError?: string
+  npmRegistry?: string; npmRegistryCustom?: string | null
+  npmRegistryManaged?: boolean; npmRegistryError?: string
   offline?: boolean
 } = {}): void {
   calls = []
   let githubProxyCustom = options.githubProxyCustom ?? null
+  let npmRegistryCustom = options.npmRegistryCustom ?? null
   vi.stubGlobal('fetch', vi.fn((input: unknown, init?: RequestInit) => {
     const path = String(input)
     calls.push({ path, body: init?.body === undefined ? null : JSON.parse(String(init.body)) })
@@ -56,6 +59,9 @@ function stubFetch(options: {
         },
         githubProxyCustom,
         githubProxyManaged: options.githubProxyManaged === true,
+        npmRegistry: options.npmRegistry ?? npmRegistryCustom ?? 'https://registry.npmjs.org',
+        npmRegistryCustom,
+        npmRegistryManaged: options.npmRegistryManaged === true,
         selfManaged: options.selfManaged !== false,
         offline: options.offline === true,
         buildEnv: options.buildEnv ?? {},
@@ -94,6 +100,12 @@ function stubFetch(options: {
       const raw = (JSON.parse(String(init?.body)) as { proxy: string | null }).proxy
       githubProxyCustom = raw === null ? null : raw.replace(/\/+$/, '')
       return json({ ok: true, githubProxyCustom })
+    }
+    if (path.endsWith('/dsh-market/npm-registry')) {
+      if (options.npmRegistryError !== undefined) return json({ ok: false, error: options.npmRegistryError })
+      const raw = (JSON.parse(String(init?.body)) as { registry: string | null }).registry
+      npmRegistryCustom = raw === null ? null : raw.replace(/\/+$/, '')
+      return json({ ok: true, npmRegistry: npmRegistryCustom ?? 'https://registry.npmjs.org', npmRegistryCustom })
     }
     if (path.endsWith('/dsh-market/self-uninstall')) {
       return options.removeOk === false
@@ -438,10 +450,12 @@ describe('SettingsCard — sidebar shortcut (#846)', () => {
     fireEvent.click(screen.getByRole('button', { name: t('setAdvanced') }))
   }
 
-  it('offers no switch on a host without sidebar panels', async () => {
+  it('offers no sidebar switch on a host without sidebar panels', async () => {
     await openWith(fakeSidebar({ supported: false }))
     expect(screen.queryByText(t('setSidebar'))).toBeNull()
-    expect(screen.queryByRole('button', { name: t('setAdvanced') })).toBeNull()
+    // Advanced still opens: it also carries the npm registry field, which a
+    // host without sidebar panels needs just as much as one with them.
+    expect(screen.getByRole('button', { name: t('setAdvanced') })).toBeTruthy()
   })
 
   it('appears once the host declares sidebar panels, off by default', async () => {
@@ -808,5 +822,84 @@ describe('SettingsCard — build environment (#336)', () => {
     fireEvent.change(editor(), { target: { value: 'CC=/usr/bin/gcc-11' } })
     fireEvent.click(screen.getByRole('button', { name: t('setBuildEnvSave') }))
     await waitFor(() => { expect(screen.getByText(/PATH is managed by the market/)).toBeTruthy() })
+  })
+})
+
+describe('SettingsCard — npm registry field', () => {
+  // An input with a datalist is exposed as a combobox by the accessibility
+  // tree, so query by its label rather than by a fixed implicit role.
+  const field = (): HTMLElement => screen.getByLabelText(t('setNpmRegistryInput'))
+
+  async function openRegistry(options: Parameters<typeof stubFetch>[0] = {}): Promise<void> {
+    stubFetch(options)
+    await open()
+    fireEvent.click(screen.getByRole('button', {
+      name: t('setAdvanced'),
+    }))
+    await waitFor(() => { expect(screen.getByText(t('setNpmRegistry'))).toBeTruthy() })
+  }
+
+  it('echoes the registry actually in force, not a blank field', async () => {
+    await openRegistry({ npmRegistry: 'http://159.1.50.180:8861/npm' })
+    expect((field() as HTMLInputElement).value).toBe('http://159.1.50.180:8861/npm')
+    expect(screen.getByText(new RegExp(t('setNpmRegistryCurrent')))).toBeTruthy()
+  })
+
+  it('offers preset sources to pick from while keeping the field editable', async () => {
+    await openRegistry()
+    expect(field().getAttribute('list')).toBeTruthy()
+    const options = document.querySelectorAll('datalist option')
+    expect(options.length).toBeGreaterThan(0)
+    expect((field() as HTMLInputElement).readOnly).toBe(false)
+  })
+
+  it('saves a custom address, normalizes the trailing slash, and confirms', async () => {
+    await openRegistry()
+    fireEvent.change(field(), { target: { value: 'http://159.1.50.180:8861/npm/' } })
+    fireEvent.click(screen.getByRole('button', { name: t('setNpmRegistrySave') }))
+    await waitFor(() => {
+      expect(calls.find(call => call.path.endsWith('/dsh-market/npm-registry'))?.body)
+        .toEqual({ registry: 'http://159.1.50.180:8861/npm' })
+    })
+    expect(screen.getByText(t('setNpmRegistrySaved'))).toBeTruthy()
+  })
+
+  it('rejects an invalid address before sending anything', async () => {
+    await openRegistry()
+    fireEvent.change(field(), { target: { value: 'ftp://files.internal/npm' } })
+    fireEvent.click(screen.getByRole('button', { name: t('setNpmRegistrySave') }))
+    expect(screen.getByText(t('setNpmRegistryInvalid'))).toBeTruthy()
+    expect(calls.find(call => call.path.endsWith('/dsh-market/npm-registry'))).toBeUndefined()
+  })
+
+  it('offers a reset only when a saved override exists', async () => {
+    await openRegistry()
+    expect(screen.queryByRole('button', { name: t('setNpmRegistryReset') })).toBeNull()
+  })
+
+  it('sends null on reset and confirms the profile address is back', async () => {
+    await openRegistry({ npmRegistryCustom: 'http://159.1.50.180:8861/npm' })
+    fireEvent.click(screen.getByRole('button', { name: t('setNpmRegistryReset') }))
+    await waitFor(() => {
+      expect(calls.find(call => call.path.endsWith('/dsh-market/npm-registry'))?.body)
+        .toEqual({ registry: null })
+    })
+    expect(screen.getByText(t('setNpmRegistryCleared'))).toBeTruthy()
+  })
+
+  it('shows the address read-only and explains why when an env var owns it', async () => {
+    await openRegistry({ npmRegistry: 'http://env.internal:4873', npmRegistryManaged: true })
+    expect(screen.queryByLabelText(t('setNpmRegistryInput'))).toBeNull()
+    expect(screen.queryByRole('button', { name: t('setNpmRegistrySave') })).toBeNull()
+    expect(screen.getByText(t('setNpmRegistryManagedHint'))).toBeTruthy()
+    expect(screen.getByText(/http:\/\/env\.internal:4873/)).toBeTruthy()
+  })
+
+  it('surfaces a server refusal instead of claiming the save landed', async () => {
+    await openRegistry({ npmRegistryError: 'npm registry is managed by DSHM_NPM_MIRROR' })
+    fireEvent.change(field(), { target: { value: 'http://x.internal:4873' } })
+    fireEvent.click(screen.getByRole('button', { name: t('setNpmRegistrySave') }))
+    await waitFor(() => { expect(screen.getByText(/npm registry is managed by DSHM_NPM_MIRROR/)).toBeTruthy() })
+    expect(screen.queryByText(t('setNpmRegistrySaved'))).toBeNull()
   })
 })

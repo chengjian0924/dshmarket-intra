@@ -580,3 +580,46 @@ describe('group CRUD (groups.ts)', () => {
     expect(state.groups).toEqual({ a: ['y'], b: [] })
   })
 })
+
+describe('npm registry persisted from the settings card', () => {
+  it('saves a normalized base and reads it back', () => {
+    const dir = stateDir()
+    try {
+      writeMarketState(dir, {
+        disabled: new Set(), groups: {}, groupOrder: [],
+        npmRegistry: 'http://159.1.50.180:8861/npm/',
+      })
+      expect(readRaw(dir).npmRegistry).toBe('http://159.1.50.180:8861/npm')
+      expect(readMarketState(dir).npmRegistry).toBe('http://159.1.50.180:8861/npm')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('an explicit undefined clears the saved override', () => {
+    const dir = stateDir()
+    try {
+      const base = { disabled: new Set<string>(), groups: {}, groupOrder: [] }
+      writeMarketState(dir, { ...base, npmRegistry: 'http://npm.internal:4873' })
+      expect(readMarketState(dir).npmRegistry).toBe('http://npm.internal:4873')
+      // The card's "reset to default" writes the field as undefined.
+      writeMarketState(dir, { ...readMarketState(dir), npmRegistry: undefined })
+      expect('npmRegistry' in readRaw(dir)).toBe(false)
+      expect(readMarketState(dir).npmRegistry).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('drops an invalid address already on disk instead of trusting it', () => {
+    const dir = stateDir()
+    try {
+      for (const bad of ['ftp://files.internal/npm', 'http://user:pw@npm.internal/', 'npm.internal:4873', 42]) {
+        writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({ npmRegistry: bad }))
+        expect(readMarketState(dir).npmRegistry, String(bad)).toBeUndefined()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

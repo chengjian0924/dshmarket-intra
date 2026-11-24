@@ -69,6 +69,8 @@ profile，因此不会出现在桌面端。请通过应用内的 **设置 → �
 
 `offline: true` 下**源就是目录**：源里带 `dsh` 字段的包自动成为可安装条目，发布插件就是上架，不需要再维护第二份清单。只有当列表需要人工筛选时，才用 `catalog:`（本地文件或内网地址）或 `plugins: [...]`（显式名单）。宿主如果走补丁层（dsh 桌面端的 profile 就是），这段配置写进 `cordis.patch.yml`，不是 `cordis.yml`。
 
+源地址也能在**插件市场 → 设置卡 → 高级 → 内网 npm 源**里直接选或填、保存立即生效，不用改文件或重启；界面保存的值优先于配置文件，点「恢复默认」就回到配置文件里的地址。只有 `DSHM_NPM_MIRROR` 环境变量比两者都优先——设了它界面会显示只读并说明原因。
+
 联网侧跑一次 `node scripts/offline-bundle.mjs --out ./bundle --target http://npm.intra.corp/`，就能拿到只含可安装条目的 `plugins.json`、全部 tarball 和一份 `publish.sh`。完整步骤、功能对照表和排错见 [OFFLINE.md](OFFLINE.md)。
 
 ## 你会得到

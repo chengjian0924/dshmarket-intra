@@ -21,7 +21,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { asChannel, type Channel } from './channels.ts'
-import { asRegion, normalizeGithubProxy, type Region } from './regions.ts'
+import { asRegion, normalizeGithubProxy, normalizeNpmRegistry, type Region } from './regions.ts'
 import { logEvent } from './log.ts'
 import { bundlePatchTargets, declaredBundlePatchFiles, entryArtifactExists } from './profile.ts'
 
@@ -376,6 +376,16 @@ export interface MarketState {
   /** User-supplied HTTPS prefix used when the built-in GitHub routes fail. */
   githubProxy?: string
   /**
+   * The npm registry saved from the market's own settings card. Absent means
+   * "the composition says" — its `config.npmRegistry`, or the region default.
+   * A saved base URL outranks the composition exactly like a hand-picked
+   * channel does; `DSHM_NPM_MIRROR` still outranks it, being the operator's
+   * escape hatch when the profile file is what they cannot edit. Normalized
+   * on the way in and out so the value shown again is the one every route
+   * actually uses (no trailing slash, no credentials/query/fragment).
+   */
+  npmRegistry?: string
+  /**
    * Whether the market also opens from its own row in the sidebar (#846).
    *
    * Off unless the user turned it on: the sidebar's global rows are the
@@ -583,6 +593,7 @@ export function readMarketState(profileDir: string): MarketState {
       region?: unknown
       regionAuto?: unknown
       githubProxy?: unknown
+      npmRegistry?: unknown
       buildEnv?: unknown
       notes?: unknown
       favorites?: unknown
@@ -609,6 +620,7 @@ export function readMarketState(profileDir: string): MarketState {
       }
     }
     const githubProxy = normalizeGithubProxy(state.githubProxy)
+    const npmRegistry = normalizeNpmRegistry(state.npmRegistry) ?? undefined
     const brokenPlugins = brokenPluginsFromUnknown(state.brokenPlugins)
     // The order and the map are two halves of one fact, and a state file can
     // carry them out of step (#964): the UI then lists a group the routes
@@ -634,6 +646,7 @@ export function readMarketState(profileDir: string): MarketState {
       blocked: blockedNames(state.blocked),
       updateExempt: updateExemptNames(state.updateExempt),
       ...(githubProxy === null ? {} : { githubProxy }),
+      ...(npmRegistry === undefined ? {} : { npmRegistry }),
       ...(brokenPlugins === undefined ? {} : { brokenPlugins }),
       // true AND false are both preserved: on a host with no settings page
       // this switch is the market's only entry, so "the user turned it off"
@@ -735,6 +748,12 @@ export function writeMarketState(profileDir: string, state: MarketState): void {
   const githubProxy = Object.prototype.hasOwnProperty.call(state, 'githubProxy')
     ? state.githubProxy
     : onDisk.githubProxy
+  // Same clear contract as githubProxy: the card offers "use the profile's
+  // value again", so an explicit undefined must remove the saved override
+  // instead of preserving the disk copy the way `??` would.
+  const npmRegistry = Object.prototype.hasOwnProperty.call(state, 'npmRegistry')
+    ? normalizeNpmRegistry(state.npmRegistry) ?? undefined
+    : onDisk.npmRegistry
   const broken = Object.prototype.hasOwnProperty.call(state, 'brokenPlugins')
     ? state.brokenPlugins
     : onDisk.brokenPlugins
@@ -766,6 +785,7 @@ export function writeMarketState(profileDir: string, state: MarketState): void {
     ...(region === undefined ? {} : { region }),
     ...(regionAuto === true ? { regionAuto: true } : {}),
     ...(githubProxy === undefined ? {} : { githubProxy }),
+    ...(npmRegistry === undefined ? {} : { npmRegistry }),
     // Omission preserves, explicit undefined clears — the same contract as
     // githubProxy above, and the one a repaired plugin needs: the entry
     // exists only while the declaration is still missing.

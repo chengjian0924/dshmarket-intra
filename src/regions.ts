@@ -473,6 +473,16 @@ export function githubProxyManaged(env: NodeJS.ProcessEnv = process.env): boolea
   return override(env, 'DSHM_GITHUB_PROXY') !== null
 }
 
+/**
+ * Whether `DSHM_NPM_MIRROR` owns the registry. An environment override cannot
+ * be changed from a settings card — the next process would put it back — so
+ * the card shows the effective address read-only instead of offering a save
+ * that would lose to it on the next boot.
+ */
+export function npmRegistryManaged(env: NodeJS.ProcessEnv = process.env): boolean {
+  return override(env, 'DSHM_NPM_MIRROR') !== null
+}
+
 /** Remember one verified route without changing other GitHub services. */
 export function rememberGithubRoute(service: GithubService, route: GithubRoute): void {
   preferredGithubRoutes.set(service, route)

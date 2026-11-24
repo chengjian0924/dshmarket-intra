@@ -88,6 +88,12 @@ interface SelfStatus {
   githubProxyCustom: string | null
   /** Environment-owned prefixes are visible but not editable. */
   githubProxyManaged: boolean
+  /** The npm registry actually in force (composition/card/env resolved). */
+  npmRegistry: string
+  /** The registry saved on the card; null while it inherits the profile. */
+  npmRegistryCustom: string | null
+  /** DSHM_NPM_MIRROR owns the registry; the card must show it read-only. */
+  npmRegistryManaged: boolean
   /**
    * Intranet mode (composition `offline: true`). The card withholds the
    * controls whose only choices are public routes, and says why.
@@ -119,6 +125,9 @@ interface StatusBody {
   githubRoutes?: MarketStatus['githubRoutes']
   githubProxyCustom?: string | null
   githubProxyManaged?: boolean
+  npmRegistry?: string
+  npmRegistryCustom?: string | null
+  npmRegistryManaged?: boolean
   selfManaged?: boolean
   offline?: boolean
   buildEnv?: Record<string, string>
@@ -187,12 +196,43 @@ function readStatus(body: StatusBody): SelfStatus {
     regionAuto: body.regionAuto === true,
     githubProxyCustom: typeof body.githubProxyCustom === 'string' ? body.githubProxyCustom : null,
     githubProxyManaged: body.githubProxyManaged === true,
+    npmRegistry: body.npmRegistry ?? '',
+    npmRegistryCustom: typeof body.npmRegistryCustom === 'string' ? body.npmRegistryCustom : null,
+    npmRegistryManaged: body.npmRegistryManaged === true,
     selfManaged: body.selfManaged !== false,
     offline: body.offline === true,
     selfUninstallReachable: body.selfUninstallReachable !== false,
     buildEnv: body.buildEnv ?? {},
   }
 }
+
+/**
+ * Normalize a registry address typed on the card, with the same rules as the
+ * server's normalizeNpmRegistry(). The server copy imports Node builtins and
+ * cannot reach the browser bundle, so the rule lives here too; the server
+ * re-checks it before saving. Null means the address cannot be used as a base.
+ */
+export function normalizeRegistryInput(value: string): string | null {
+  const raw = value.trim()
+  if (raw === '' || raw.includes('\\')) return null
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (parsed.username !== '' || parsed.password !== '') return null
+    if (parsed.search !== '' || parsed.hash !== '') return null
+    const path = parsed.pathname.replace(/\/+$/u, '')
+    return `${parsed.origin}${path}`
+  } catch {
+    return null
+  }
+}
+
+/** Familiar starting points in the address picker; the field stays editable. */
+export const REGISTRY_PRESETS = [
+  'https://registry.npmjs.org',
+  'https://mirrors.cloud.tencent.com/npm',
+  'http://127.0.0.1:4873',
+] as const
 
 /** Render the effective build environment as one `KEY=value` line each. */
 export function buildEnvToText(env: Record<string, string>): string {
@@ -249,6 +289,7 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
   // Several cards can be mounted at once (settings list, bundle page, the
   // settings tab), so the disclosure's id has to be per instance.
   const advancedId = useId()
+  const registryListId = useId()
   const [, bumpEntries] = useState(0)
   const [entrySaving, setEntrySaving] = useState(0)
   const [sidebarState, setSidebarState] = useState(() => ({
@@ -287,6 +328,12 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
   const [proxyEditing, setProxyEditing] = useState(false)
   const [proxyDraft, setProxyDraft] = useState('')
   const [proxySaving, setProxySaving] = useState(false)
+  /** Draft of the npm-registry field, seeded once from the saved value. */
+  const [registryDraft, setRegistryDraft] = useState('')
+  const registrySeeded = useRef(false)
+  const [registrySaving, setRegistrySaving] = useState(false)
+  /** One-shot confirmation after the registry address was saved or cleared. */
+  const [registryNotice, setRegistryNotice] = useState<string | null>(null)
   /** Draft of the build-environment editor (#336), seeded once from status. */
   const [envText, setEnvText] = useState('')
   const envSeeded = useRef(false)
@@ -322,7 +369,9 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
           setStatus({
             version: null, restart: false, channel: 'stable', channels: ['stable', 'beta'],
             region: 'global', regions: REGIONS, regionAuto: false,
-            githubProxyCustom: null, githubProxyManaged: false, selfManaged: true, offline: false, selfUninstallReachable: true, buildEnv: {},
+            githubProxyCustom: null, githubProxyManaged: false,
+            npmRegistry: '', npmRegistryCustom: null, npmRegistryManaged: false,
+            selfManaged: true, offline: false, selfUninstallReachable: true, buildEnv: {},
           })
         }
       }
@@ -503,6 +552,49 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
     }
   }, [envText, post, t])
 
+  /**
+   * Seed the registry field from what the server has saved — ONCE. When
+   * nothing is saved the field shows the address actually in force (which may
+   * come from the profile or an env override), so the user always sees the
+   * real answer rather than an empty box.
+   */
+  useEffect(() => {
+    if (status === null || registrySeeded.current) return
+    registrySeeded.current = true
+    setRegistryDraft(status.npmRegistryCustom ?? status.npmRegistry)
+  }, [status])
+
+  /** Persist the registry address; null restores the profile's own value. */
+  const onSaveRegistry = useCallback((registry: string | null) => {
+    const normalized = registry === null ? null : normalizeRegistryInput(registry)
+    if (registry !== null && normalized === null) {
+      setRegistryNotice(null)
+      setError(t('setNpmRegistryInvalid'))
+      return
+    }
+    setError(null)
+    setRegistryNotice(null)
+    setRegistrySaving(true)
+    void (async () => {
+      try {
+        const body = await post(api('/dsh-market/npm-registry'), { registry: normalized }) as {
+          ok?: boolean; error?: string; npmRegistry?: string; npmRegistryCustom?: string | null
+        }
+        if (body.ok !== true) { setError(body.error ?? t('setSelfFailed')); return }
+        // Read back what the server applied, not what we sent: it is the one
+        // that normalized the URL and resolved the effective address.
+        setRegistryDraft(body.npmRegistryCustom ?? body.npmRegistry ?? '')
+        setRegistryNotice(registry === null ? t('setNpmRegistryCleared') : t('setNpmRegistrySaved'))
+        const fresh = await fetch(api('/dsh-market/status'), { cache: 'no-store' })
+        if (fresh.ok) setStatus(readStatus(await fresh.json() as StatusBody))
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause))
+      } finally {
+        setRegistrySaving(false)
+      }
+    })()
+  }, [post, t])
+
   const onSidebar = useCallback((next: boolean) => {
     if (sidebar === undefined) return
     setError(null)
@@ -622,7 +714,10 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
       ),
     ))
   }
-  const advanced = entryRows.length > 0
+  // The registry field lives here too, so the group is no longer conditional
+  // on the host offering entry doors: an intranet network needs to name its
+  // source whether or not it has a sidebar to hide.
+  const advanced = status !== null
     ? h('div', { className: css.setAdvanced },
         h('button', {
           type: 'button',
@@ -640,7 +735,53 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
             h(IconChevronDownOutline14, { size: 14 })),
         ),
         advancedOpen
-          ? h('div', { id: advancedId, className: css.setAdvancedBody }, entryRows.map((node, index) => h(Fragment, { key: index }, node)))
+          ? h('div', { id: advancedId, className: css.setAdvancedBody },
+              // npm source first: on an intranet this is the reason somebody
+              // opens Advanced, and it must not sit below entry switches.
+              h('div', { className: css.setConfirm },
+                h('div', { className: css.setLabel }, t('setNpmRegistry')),
+                h('div', { className: css.setHint },
+                  status.npmRegistryManaged
+                    ? t('setNpmRegistryManagedHint')
+                    : status.npmRegistryCustom !== null
+                      ? t('setNpmRegistrySavedHint')
+                      : t('setNpmRegistryHint')),
+                h('div', { className: css.setHint }, `${t('setNpmRegistryCurrent')} ${status.npmRegistry || t('setNpmRegistryNone')}`),
+                status.npmRegistryManaged
+                  ? null
+                  : h(Fragment, null,
+                      h('input', {
+                        className: css.setProxyInput,
+                        type: 'text',
+                        list: registryListId,
+                        value: registryDraft,
+                        spellCheck: false,
+                        'aria-label': t('setNpmRegistryInput'),
+                        placeholder: 'http://npm.internal:4873/',
+                        disabled: registrySaving,
+                        onChange: (event: { currentTarget: { value: string } }) => { setRegistryDraft(event.currentTarget.value) },
+                      }),
+                      h('datalist', { id: registryListId },
+                        REGISTRY_PRESETS.map(preset => h('option', { key: preset, value: preset }))),
+                      h('div', { className: css.setActions },
+                        status.npmRegistryCustom !== null
+                          ? h(Button, {
+                              variant: 'ghost', size: 'sm', disabled: registrySaving,
+                              onClick: () => { onSaveRegistry(null) },
+                            }, t('setNpmRegistryReset'))
+                          : null,
+                        h(Button, {
+                          variant: 'primary', size: 'sm', disabled: registrySaving,
+                          onClick: () => { onSaveRegistry(registryDraft) },
+                        }, t('setNpmRegistrySave')),
+                      ),
+                      registryNotice !== null
+                        ? h('div', { className: css.setNoticeOk }, registryNotice)
+                        : null,
+                    ),
+              ),
+              entryRows.map((node, index) => h(Fragment, { key: index }, node)),
+            )
           : null,
       )
     : null

@@ -78,6 +78,8 @@ On a machine with no public internet, the market would otherwise spend a 15-seco
 
 Under `offline: true` the registry **is** the catalog: every package in it that declares a `dsh` field is listed, so publishing a plugin is what puts it on the shelf and there is no second file to keep in sync. Reach for `catalog:` (a local file or an intranet URL) or `plugins: [...]` (an explicit list) only when the listing has to be curated. On a host that composes through a patch layer — dsh's desktop profile does — these entries belong in `cordis.patch.yml` rather than `cordis.yml`.
 
+The address can also be picked or typed in **market → settings card → Advanced → Internal npm registry**. Saving applies at once without a restart; a saved address wins over the profile, and "Reset to default" goes back to the profile's value. Only `DSHM_NPM_MIRROR` outranks both — when it is set the field is shown read-only with the reason.
+
 Run `node scripts/offline-bundle.mjs --out ./bundle --target http://npm.intra.corp/` on the connected side to get a `plugins.json` holding only installable entries, every tarball, and a generated `publish.sh`. Full steps, the feature matrix and troubleshooting: [OFFLINE.md](OFFLINE.md) (Chinese).
 
 ## What you get

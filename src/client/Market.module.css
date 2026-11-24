@@ -1152,6 +1152,7 @@
 .setLabelBox{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0}
 .setLabel{font-size:13px;line-height:20px}
 .setHint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#8b93a1)}
+.setNoticeOk{font-size:12px;line-height:18px;color:var(--dsw-alias-state-success-primary,#16a34a)}
 /* The entry switches (#1015) are advanced discoverability: collapsed by
    default, and separated from the settings below because the group is one
    decision, not another row of it. */
