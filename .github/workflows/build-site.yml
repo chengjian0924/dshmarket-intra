@@ -1,18 +1,15 @@
-name: Build site
+name: Build site (disabled)
 
+# DISABLED on the intranet fork (2026-12-14). This workflow builds
+# dshmarket.com from awesome-dsh-plugin.com and deploys it to GitHub Pages.
+# This fork has no Pages site, so `deploy-pages` failed on every one of the
+# 32 scheduled runs since 2026-11-24 while the other 8 steps stayed green.
+# The site it builds is the public one; the intranet market does not use it.
+#
+# To re-enable (only after configuring Pages in this repository): remove the
+# `if: false` on the job below and restore the schedule/push triggers here.
 on:
-  # The catalog changes upstream, not here, so the site has to rebuild on a
-  # clock as well as on pushes — otherwise a plugin listed today would not get
-  # a page until someone happened to touch this repository.
-  schedule:
-    - cron: '41 3 * * *'
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'site/**'
-      - 'scripts/build-site.mjs'
-      - '.github/workflows/build-site.yml'
 
 # The build never writes to the repository: snapshots are fetched into the
 # ephemeral checkout and docs/ ships as a Pages artifact.
@@ -29,6 +26,9 @@ concurrency:
 
 jobs:
   build:
+    # Kept in the file, not deleted: the build recipe stays reviewable and
+    # re-enabling is a one-line change once Pages exists on this fork.
+    if: false
     runs-on: ubuntu-latest
     environment:
       name: github-pages
