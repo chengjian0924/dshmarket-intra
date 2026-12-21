@@ -39,12 +39,20 @@
 
 | 你配了什么 | 市场列什么 |
 |---|---|
-| 只配 `offline: true` | 源里带 `dsh` 字段的包 —— 也就是插件；依赖包（pnpm、@babel/* 等）不会出现 |
+| 只配 `offline: true` | 源里的**插件本体**：带 `dsh` 字段、且不被别的插件声明为自己依赖的包。普通库（pnpm、@babel/* 等）和 bundle 的组成件（strategy / source 等子包）都不会单列成一张卡 |
 | `npmRegistry: <内网源>` | 同上，读你配的那个源 |
 | `plugins: [...]` | 只列这些包，且**不再过滤**：名单是你说的，市场照办 |
 | `catalog: <文件或 URL>` | 你给的目录文档，不再读源 |
 
-判定"是不是插件"用的是 `package.json` 里的 `dsh` 字段——每个 DSH 插件都有，普通库都没有（内网包里 13 个插件全有，它们的依赖全没有）。`keywords` 不作判据：有几个插件 `keywords` 是空的，按关键字过滤会把它们藏起来。
+判定分两道，缺一不可。
+
+第一道：`package.json` 里有没有 `dsh` 字段。每个 DSH 插件都有，普通库都没有。`keywords` 不作判据：有几个插件 `keywords` 是空的，按关键字过滤会把它们藏起来。
+
+第二道：这个包有没有被源里另一个插件写进自己的 `dependencies` / `optionalDependencies`。有，说明它是那个插件的**组成件**——装本体就会带上它，不该再单列一张卡。原因是 `dsh` 字段说的是"我属于某个 DSH 插件"，不是"我是一个插件"：按 bundle 形式发布的插件会给每个成员都写上 `dsh`，因为成员正是靠这个字段声明自己贡献什么（memory source 写 `dsh.client`，strategy 写 `dsh.bundle.patch`）。
+
+`peerDependencies` 不算所有权：插件之间用 peer 表示"可选搭配"，按它折叠会把真插件藏掉。
+
+最早踩到这个坑的是 `dsh-mnemon`：本体加 19 个成员一起进源，市场上一个插件变成九张卡，其中八张还都挂着"已安装"，但没有一张能单独装。之前的 Windows 离线包 13 个插件都是单包发布，所以只看第一道判据够用，这个缺口看不见。
 
 读源需要"这个源有哪些包"。市场按顺序试三个标准端点：`/-/v1/search`、`/-/all`、`/-/ping`（最后这个是我们离线包里快照服务器的约定，返回 `selection.plugins`）。**你的源至少要答一个**：Verdaccio、Nexus、cnpm 都答前两个；随离线包附带的 `serve.mjs` 已补齐前两个。
 
@@ -187,7 +195,7 @@ curl -s localhost:<dsh端口>/dsh-market/status | jq '{offline,catalog,region,pn
 
 **目录更新后页面没变化**——刷新页面即可（文件源每次请求都重读，没有缓存兜底，这是刻意的：过期目录会让今早刚发布的插件显示成"不存在"）。
 
-**我把插件发布到源里了，市场里看不到**——按顺序查三件事：① 源的 `/-/v1/search`、`/-/all`、`/-/ping` 是否至少答了一个（`curl http://127.0.0.1:4873/-/v1/search?text=`）；② 该包 `package.json` 里有没有 `dsh` 字段（`npm view <包名> dsh`）；③ 状态里的源地址是不是你以为的那个（`curl -s localhost:<dsh端口>/dsh-market/status | jq .catalog`）。三条都正常还是看不到，就在配置里加 `plugins: [<包名>]` —— 显式名单会跳过过滤，直接按名字读。若源是那个只读快照服务器，先 `node add-plugin.mjs --list` 确认包真的写进了 `registry.json`（写入和当前市场读的是同一个目录）。
+**我把插件发布到源里了，市场里看不到**——按顺序查四件事：① 源的 `/-/v1/search`、`/-/all`、`/-/ping` 是否至少答了一个（`curl http://127.0.0.1:4873/-/v1/search?text=`）；② 该包 `package.json` 里有没有 `dsh` 字段（`npm view <包名> dsh`）；③ 它是不是被同源的另一个插件写进了自己的 `dependencies`——是的话它被当成那个 bundle 的组成件折进去了，日志里会有一行 `catalog: folded <包名> (of <本体>)` 明说；④ 状态里的源地址是不是你以为的那个（`curl -s localhost:<dsh端口>/dsh-market/status | jq .catalog`）。四条都对还是看不到，就在配置里加 `plugins: [<包名>]` —— 显式名单会跳过这两道判据，直接按名字读。若源是那个只读快照服务器，先 `node add-plugin.mjs --list` 确认包真的写进了 `registry.json`（写入和当前市场读的是同一个目录）。
 
 **内网源就在本机，但安装/目录请求报连不上**——如果这台机器设了 `HTTP_PROXY`，检查代理是否会拦截 `127.0.0.1`。市场对 loopback 地址直接连（不走代理），pnpm 子进程也会把该地址写进 `npm_config_noproxy`；代理若是透明拦截型（返回 502 之类），需要把它对本机的转发关掉。
 
@@ -200,7 +208,7 @@ curl -s localhost:<dsh端口>/dsh-market/status | jq '{offline,catalog,region,pn
 | `src/offline.ts` | 模式开关、公网主机名单、拦截规则 |
 | `src/net.ts` | 所有出站请求的唯一出口，拦截点在这里；loopback 直连 |
 | `src/regions.ts` | `npmRegistry` / `catalog` / `plugins` 解析，内网默认源，路由表收缩 |
-| `src/catalog-registry.ts` | 把源读成目录：枚举、`dsh` 过滤、条目合成 |
+| `src/catalog-registry.ts` | 把源读成目录：枚举、`dsh` 过滤、bundle 组成件折叠、条目合成 |
 | `src/registry.ts` | 目录读取（`url` / `npm` / `file` / `registry` 四种来源） |
 | `src/routes.ts` | 配置装载、状态上报（`offline` / `catalog`）、安装来源拒绝 |
 | `src/dsh-cli.ts` | pnpm 子进程的 registry 与 noproxy 注入 |

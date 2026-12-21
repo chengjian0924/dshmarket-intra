@@ -17,16 +17,33 @@
  *    neither can still answer `/-/ping` with its selection, which is the
  *    convention our own offline bundle uses.
  * 2. Read each package's own manifest and keep the ones that are DSH
- *    plugins. This is the step that makes the result usable: an intranet
+ *    ROOTS. This is the step that makes the result usable: an intranet
  *    registry carries the plugins' DEPENDENCIES too — pnpm itself, the
  *    @babel/* tree, every transitive library — and listing those as
  *    installable plugins would bury thirteen entries under several hundred.
  *
- * The discriminator is the `dsh` field in package.json, which every plugin
- * carries and no ordinary library does (verified against all thirteen
- * packages in the Windows offline bundle: the field is present on each, and
- * on none of their dependencies). `keywords` alone is not enough — several
- * plugins ship `keywords: []`, so a keyword rule would silently hide them.
+ * Two tests mark a root, and both are needed.
+ *
+ * The `dsh` field in package.json separates plugins from libraries.
+ * `keywords` alone is not enough — several plugins ship `keywords: []`, so a
+ * keyword rule would silently hide them.
+ *
+ * The field alone is not enough either. It says "this package belongs to a
+ * DSH plugin", not "this package is one": a plugin published as a family
+ * puts `dsh` on its members too, because that is how a member declares the
+ * surface it contributes — `dsh.client` for a memory source,
+ * `dsh.bundle.patch` for a strategy. So a package named in another plugin's
+ * `dependencies` is a BUNDLE COMPONENT: installing its root installs it, and
+ * it gets no card of its own. When the first such bundle reached an intranet
+ * registry, one plugin became nine cards — eight of them pieces of it, each
+ * marked installed, none of them installable on its own. The Windows offline
+ * bundle this source was first checked against had thirteen plugins that all
+ * shipped as a single package, so the field was sufficient there and the gap
+ * could not be seen.
+ *
+ * `peerDependencies` claims nothing on purpose: one plugin peering another is
+ * how an optional companion is declared, and folding on it would withdraw
+ * real plugins from the market.
  *
  * Nothing here caches. The registry is asked on every load for the same
  * reason the file source is re-read: a plugin uploaded this morning is
@@ -73,6 +90,9 @@ interface Manifest {
   repository?: unknown
   homepage?: unknown
   author?: unknown
+  /** The packages this one pulls in, which makes them its components. */
+  dependencies?: unknown
+  optionalDependencies?: unknown
 }
 
 /** A packument: the per-package document a registry serves at `/<name>`. */
@@ -248,9 +268,55 @@ function authorOf(manifest: Manifest): string | null {
  * source lists packages, and the same registry holds every dependency of
  * every one of them. A keyword test would both miss plugins that publish no
  * keywords and admit libraries that happen to be tagged `dsh`.
+ *
+ * This is the first of two tests. It cannot tell a plugin from a member of
+ * one, because both carry the field — the component test in
+ * `catalogFromRegistry` applies the second one and folds the members away.
  */
 function isPlugin(manifest: Manifest): boolean {
   return manifest.dsh !== undefined && manifest.dsh !== null
+}
+
+/**
+ * The package names a manifest declares as its own.
+ *
+ * `dependencies` and `optionalDependencies` only. A peer edge is a
+ * compatibility statement, not an ownership claim, so treating it as one
+ * would hide plugins that merely work together.
+ */
+function claimsOf(manifest: Manifest): string[] {
+  const names: string[] = []
+  for (const field of [manifest.dependencies, manifest.optionalDependencies]) {
+    if (field === null || typeof field !== 'object') continue
+    for (const key of Object.keys(field as Record<string, unknown>)) {
+      const name = key.trim()
+      if (name !== '') names.push(name)
+    }
+  }
+  return names
+}
+
+/**
+ * The plugin root a package is a component of, or null when it is one itself.
+ *
+ * The walk along the claim chain, not the single edge, is the point. Two
+ * reasons: a member of a member is still a member — a family can nest — and a
+ * chain that comes back on itself means two packages each declaring the other
+ * as its owner, where folding either one would withdraw a real plugin on a tie
+ * nothing here can break. Unclaimed packages end the walk at themselves, which
+ * is what "not a component" looks like.
+ */
+function componentOf(npm: string, claimedBy: ReadonlyMap<string, string>): string | null {
+  const chain = new Set<string>([npm])
+  let current = npm
+  for (;;) {
+    const claimant = claimedBy.get(current)
+    if (claimant === undefined) break
+    if (chain.has(claimant)) return null
+    chain.add(claimant)
+    current = claimant
+  }
+  return current === npm ? null : current
 }
 
 /** A date from a packument's `time` map, in the catalog's YYYY-MM-DD form. */
@@ -340,8 +406,11 @@ function latestOf(packument: Packument): { manifest: Manifest; version: string |
   return { manifest, version, added: dayOf(time?.[version]) ?? dayOf(time?.created) }
 }
 
-/** One package read, with the reason it was skipped when it was not a plugin. */
-type ReadResult = { entry: RegistryPlugin } | { skipped: string }
+/**
+ * One package read: its catalog entry and the packages it declares as its
+ * own, with the reason it was skipped when it was not a plugin.
+ */
+type ReadResult = { entry: RegistryPlugin; claims: string[] } | { skipped: string }
 
 async function readPackage(base: string, name: string, filterPlugins: boolean): Promise<ReadResult> {
   const url = `${base}/${packagePath(name)}`
@@ -349,7 +418,7 @@ async function readPackage(base: string, name: string, filterPlugins: boolean): 
   const latest = latestOf(body as Packument)
   if (latest === null) return { skipped: 'no published version' }
   if (filterPlugins && !isPlugin(latest.manifest)) return { skipped: 'not a DSH plugin (no `dsh` field)' }
-  return { entry: entryFrom(name, latest.manifest, latest.version, latest.added) }
+  return { entry: entryFrom(name, latest.manifest, latest.version, latest.added), claims: claimsOf(latest.manifest) }
 }
 
 /** Run `task` over `items` with at most `limit` in flight, preserving order. */
@@ -371,12 +440,13 @@ async function mapLimited<T, R>(items: readonly T[], limit: number, task: (item:
  * The catalog, read out of a registry.
  *
  * `names` short-circuits discovery: an operator who states the plugin list
- * gets exactly that list, in that order, and nothing is filtered out — the
- * statement is theirs. Without it, the registry is asked and the `dsh` field
- * decides.
+ * gets exactly that list, in that order, and neither test runs — the
+ * statement is theirs, and it is the way out for a deployment whose members
+ * are meant to be listed on their own. Without it, the registry is asked and
+ * the `dsh` field plus the component test decide.
  *
  * @throws when the registry cannot be asked, when it names no packages, or
- * when none of the packages it names is a plugin — three different
+ * when none of the packages it names is a plugin root — three different
  * situations with three different things for the operator to fix, so the
  * message says which one happened.
  */
@@ -414,14 +484,46 @@ export async function catalogFromRegistry(registry: string, names?: readonly str
   const plugins: RegistryPlugin[] = []
   const skipped: string[] = []
   const seen = new Set<string>()
+  const collisions: string[] = []
+  const components: { name: string; root: string }[] = []
+  // Which package owns which. This needs every manifest in hand: the root is
+  // not necessarily read before the member it claims, and the reads above
+  // finish in whatever order six workers returned them.
+  const claimedBy = new Map<string, string>()
+  if (!explicit) {
+    for (const result of results) {
+      if (!('entry' in result)) continue
+      const root = result.entry.npm
+      if (root === undefined || root === null) continue
+      for (const claim of result.claims) {
+        if (claim === root || claimedBy.has(claim)) continue
+        claimedBy.set(claim, root)
+      }
+    }
+  }
   for (const result of results) {
     if ('entry' in result) {
+      const entry = result.entry
+      // A member of a bundle published alongside its root is not a listing.
+      // Its root carries it, and a card of its own reads as nine plugins
+      // where the deployment has one.
+      const npm = entry.npm
+      if (typeof npm === 'string') {
+        const root = componentOf(npm, claimedBy)
+        if (root !== null) {
+          components.push({ name: npm, root })
+          continue
+        }
+      }
       // Two packages can share a leaf name (`@a/ui`, `@b/ui`). The catalog is
       // keyed by display name in several places, so the second one keeps its
       // scope rather than silently replacing the first.
-      if (seen.has(result.entry.name)) result.entry.name = `${String(result.entry.owner)}/${result.entry.name}`
-      seen.add(result.entry.name)
-      plugins.push(result.entry)
+      if (seen.has(entry.name)) {
+        collisions.push(entry.npm ?? entry.name)
+        entry.name = `${String(entry.owner)}/${entry.name}`
+      }
+      seen.add(entry.name)
+      plugins.push(entry)
     } else {
       skipped.push(result.skipped)
     }
@@ -430,15 +532,31 @@ export async function catalogFromRegistry(registry: string, names?: readonly str
   if (plugins.length === 0) {
     const detail = explicit
       ? `none of the ${String(candidates.length)} names configured could be read as a plugin`
-      : `it holds ${String(candidates.length)} packages and none of them carries the \`dsh\` field that marks a plugin`
+      : components.length > 0
+        // The field is there and the market still shows nothing: without this
+        // branch the operator goes hunting for a `dsh` field that is present,
+        // instead of naming the packages in `plugins:`.
+        ? `it holds ${String(candidates.length)} packages and the ${String(components.length)} carrying the \`dsh\` field are all declared dependencies of another package (${components.slice(0, 3).map(component => component.name).join(', ')})`
+        : `it holds ${String(candidates.length)} packages and none of them carries the \`dsh\` field that marks a plugin`
     throw new Error(`the registry at ${base} lists no installable plugins — ${detail}`)
   }
 
-  logEvent('info', 'registry', `catalog: ${String(plugins.length)} plugins from ${base}${answered.length > 0 ? ` (index: ${answered.join(', ')})` : ''}, ${String(skipped.length)} packages skipped`)
+  logEvent('info', 'registry', `catalog: ${String(plugins.length)} plugins from ${base}${answered.length > 0 ? ` (index: ${answered.join(', ')})` : ''}, ${String(skipped.length)} packages skipped${components.length > 0 ? `, ${String(components.length)} bundle components folded` : ''}`)
   if (skipped.length > 0) {
     // One line, truncated: the shape of the list matters more than each
     // library's name, and this fires on every load.
     logEvent('info', 'registry', `catalog: skipped ${skipped.slice(0, 6).join('; ')}${skipped.length > 6 ? ` … and ${String(skipped.length - 6)} more` : ''}`)
+  }
+  if (components.length > 0) {
+    // Named with their roots, because this is the list an operator reads
+    // after asking "I published it, why is it not in the market" — and the
+    // root is what tells them the fold was right rather than a bug.
+    logEvent('info', 'registry', `catalog: folded ${components.slice(0, 6).map(component => `${component.name} (of ${component.root})`).join('; ')}${components.length > 6 ? ` … and ${String(components.length - 6)} more` : ''}`)
+  }
+  if (collisions.length > 0) {
+    // Renamed above, so nothing is lost — but two packages sharing a display
+    // name is why a card reads `owner/name`, and that is worth one line.
+    logEvent('info', 'registry', `catalog: ${String(collisions.length)} packages share a display name: ${collisions.slice(0, 6).join(', ')}`)
   }
 
   // Only the categories actually used are declared, so the filter bar shows

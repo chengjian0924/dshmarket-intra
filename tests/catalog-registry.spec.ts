@@ -71,16 +71,114 @@ const PACKS: Record<string, unknown> = {
   },
 }
 
+/**
+ * A plugin published as a family — the shape dsh-mnemon actually ships.
+ *
+ * The root names every member in its `dependencies`, and a member carries a
+ * `dsh` field of its own because that is how it declares the surface it
+ * contributes. So the field alone would list one bundle as five plugins.
+ *
+ * The fixture is deliberately awkward in the three places the rule has to get
+ * right: `dsh-kb-deeper` is a member of a member (the claim chain is a walk,
+ * not one hop), `dsh-kb-companion` is peered rather than depended on (a
+ * companion is still a plugin), and `fflate` is a plain library (skipped by the
+ * field test, never by the component one).
+ */
+const FAMILY: Record<string, unknown> = {
+  'dsh-kb': {
+    name: 'dsh-kb',
+    'dist-tags': { latest: '1.4.0' },
+    versions: {
+      '1.4.0': {
+        name: 'dsh-kb',
+        version: '1.4.0',
+        description: 'Knowledge base bundle',
+        keywords: ['deepseek-harness', 'dsh', 'knowledge'],
+        dsh: { bundle: { plugins: ['dsh-kb-source-a'] } },
+        dependencies: { 'dsh-kb-source-a': '^1.4.0', 'dsh-kb-strategy-b': '^1.4.0', fflate: '^0.8.2' },
+        peerDependencies: { 'dsh-kb-companion': '^2.0.0' },
+        dist: { tarball: '/tarballs/dsh-kb-1.4.0.tgz' },
+      },
+    },
+  },
+  'dsh-kb-source-a': {
+    name: 'dsh-kb-source-a',
+    'dist-tags': { latest: '1.4.0' },
+    versions: {
+      '1.4.0': {
+        name: 'dsh-kb-source-a',
+        version: '1.4.0',
+        description: 'Document source for the knowledge base bundle',
+        // A member loading inside its root: `external` is how the browser
+        // module says so, and the `dsh` field is present all the same.
+        dsh: { client: { platform: 'web', immediately: false, external: ['dsh-kb/client'] } },
+        dependencies: { 'dsh-kb-deeper': '^1.4.0' },
+        peerDependencies: { 'dsh-kb': '^1.4.0' },
+        dist: { tarball: '/tarballs/dsh-kb-source-a-1.4.0.tgz' },
+      },
+    },
+  },
+  'dsh-kb-deeper': {
+    name: 'dsh-kb-deeper',
+    'dist-tags': { latest: '1.4.0' },
+    versions: {
+      '1.4.0': {
+        name: 'dsh-kb-deeper',
+        version: '1.4.0',
+        dsh: { client: { platform: 'web' } },
+        peerDependencies: { 'dsh-kb': '^1.4.0' },
+        dist: { tarball: '/tarballs/dsh-kb-deeper-1.4.0.tgz' },
+      },
+    },
+  },
+  'dsh-kb-strategy-b': {
+    name: 'dsh-kb-strategy-b',
+    'dist-tags': { latest: '1.4.0' },
+    versions: {
+      '1.4.0': {
+        name: 'dsh-kb-strategy-b',
+        version: '1.4.0',
+        description: 'Capture strategy shipped by the bundle',
+        // A strategy carries no runtime surface at all: only a patch, which is
+        // what made these the easiest ones to publish as their own cards.
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+        dist: { tarball: '/tarballs/dsh-kb-strategy-b-1.4.0.tgz' },
+      },
+    },
+  },
+  'dsh-kb-companion': {
+    name: 'dsh-kb-companion',
+    'dist-tags': { latest: '2.0.1' },
+    versions: {
+      '2.0.1': {
+        name: 'dsh-kb-companion',
+        version: '2.0.1',
+        description: 'Optional companion plugin',
+        dsh: { client: { platform: 'web' } },
+        dist: { tarball: '/tarballs/dsh-kb-companion-2.0.1.tgz' },
+      },
+    },
+  },
+  fflate: {
+    name: 'fflate',
+    'dist-tags': { latest: '0.8.2' },
+    versions: { '0.8.2': { name: 'fflate', version: '0.8.2', dist: { tarball: '/tarballs/fflate.tgz' } } },
+  },
+}
+
 interface StubOptions {
   /** Which discovery endpoints this registry answers. */
   search?: boolean
   all?: boolean
   pingSelection?: boolean
+  /** Which packages the registry holds. Defaults to the single-package plugins. */
+  packs?: Record<string, unknown>
 }
 
 /** A registry that answers the way a real one does, over real HTTP. */
 async function registry(options: StubOptions = {}): Promise<{ url: string; close: () => Promise<void>; requests: string[] }> {
   const requests: string[] = []
+  const packs = options.packs ?? PACKS
   const server: Server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1')
     const path = decodeURIComponent(url.pathname).replace(/^\//u, '')
@@ -89,17 +187,17 @@ async function registry(options: StubOptions = {}): Promise<{ url: string; close
       response.writeHead(status, { 'content-type': 'application/json' })
       response.end(JSON.stringify(body))
     }
-    const names = Object.keys(PACKS)
+    const names = Object.keys(packs)
     if (path === '-/v1/search' && options.search !== false) {
       const text = (url.searchParams.get('text') ?? '').toLowerCase()
       const matched = names
         .filter(name => text === '' || name.toLowerCase().includes(text))
-        .map(name => ({ package: { name, version: (PACKS[name] as { 'dist-tags': { latest: string } })['dist-tags'].latest } }))
+        .map(name => ({ package: { name, version: (packs[name] as { 'dist-tags': { latest: string } })['dist-tags'].latest } }))
       return reply(200, { objects: matched, total: matched.length })
     }
     if (path === '-/all' && options.all !== false) {
       const all: Record<string, unknown> = {}
-      for (const name of names) all[name] = PACKS[name]
+      for (const name of names) all[name] = packs[name]
       return reply(200, all)
     }
     if (path === '-/ping') {
@@ -108,7 +206,7 @@ async function registry(options: StubOptions = {}): Promise<{ url: string; close
         ? {}
         : { service: 'stub', selection: { plugins: { 'dsh-context': '0.81.0', '@liustack/modlens': '3.27.2', pnpm: '11.28.5' } } })
     }
-    const pack = PACKS[path]
+    const pack = packs[path]
     if (pack !== undefined) return reply(200, pack)
     return reply(404, { error: 'not found' })
   })
@@ -206,6 +304,50 @@ describe('a catalog read out of a registry', () => {
       // told what it holds must not filter the answer.
       const catalog = await catalogFromRegistry(source.url, ['pnpm'])
       expect(catalog.plugins.map(plugin => plugin.npm)).toEqual(['pnpm'])
+    } finally {
+      await source.close()
+    }
+  })
+
+  it('shows a bundle as the plugin it is, not as its parts', async () => {
+    const source = await registry({ packs: FAMILY })
+    try {
+      const catalog = await catalogFromRegistry(source.url)
+      // The root carries its members, and a member two hops down the chain is
+      // carried as surely as a direct one. `dsh-kb-companion` survives because
+      // a peer edge says "works with", not "part of".
+      expect(catalog.plugins.map(plugin => plugin.npm)).toEqual(['dsh-kb', 'dsh-kb-companion'])
+      expect(catalog.count).toBe(2)
+    } finally {
+      await source.close()
+    }
+  })
+
+  it('lists the members on their own when no root claims them', async () => {
+    // The rule is the claim edge, never a name pattern: a registry that holds
+    // only the pieces has nothing that says who owns them, and an operator
+    // installing one by hand is the deployment this source exists to serve.
+    const parts: Record<string, unknown> = {
+      'dsh-kb-source-a': FAMILY['dsh-kb-source-a'],
+      'dsh-kb-strategy-b': FAMILY['dsh-kb-strategy-b'],
+      'dsh-kb-companion': FAMILY['dsh-kb-companion'],
+    }
+    const source = await registry({ packs: parts })
+    try {
+      const catalog = await catalogFromRegistry(source.url)
+      expect(catalog.plugins.map(plugin => plugin.npm).sort()).toEqual(['dsh-kb-companion', 'dsh-kb-source-a', 'dsh-kb-strategy-b'])
+    } finally {
+      await source.close()
+    }
+  })
+
+  it('names a member anyway when the operator states it', async () => {
+    const source = await registry({ packs: FAMILY })
+    try {
+      // The way out for a deployment that wants a member listed on its own:
+      // a stated list is the operator's answer, and nothing filters it.
+      const catalog = await catalogFromRegistry(source.url, ['dsh-kb', 'dsh-kb-strategy-b'])
+      expect(catalog.plugins.map(plugin => plugin.npm)).toEqual(['dsh-kb', 'dsh-kb-strategy-b'])
     } finally {
       await source.close()
     }
