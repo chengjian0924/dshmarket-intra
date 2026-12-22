@@ -39,6 +39,11 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # 内网分叉不发公共 npm：trusted publishing 只认 dsh-market/dsh-market
+    # 这一个仓库 + release.yml 这一个文件名，而且公共源上 dshmarket 的版本号
+    # 归上游占用。这个仓库的出包走 package.yml（tarball + GitHub Release）。
+    # 留着这道判断，是为了 tag 推过来时这里显示「跳过」而不是一条永远的红。
+    if: github.repository == 'dsh-market/dsh-market'
     env:
       DEV: ${{ github.event_name == 'workflow_dispatch' }}
     steps:

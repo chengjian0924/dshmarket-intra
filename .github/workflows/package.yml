@@ -1,0 +1,108 @@
+name: package
+#
+# 内网分叉的出包路径：构建 → `npm pack` → 产物挂到 GitHub Release。
+#
+# 这里**不发公共 npm**。两个原因，缺一不可地说明为什么发不了也不该发：
+# npm 上 `dshmarket` 的 trusted publishing 只认 `dsh-market/dsh-market`
+# 这一个仓库加 `release.yml` 这一个文件名（见 release.yml 顶部），换仓库
+# 拿到的 OIDC token 不被 npm 承认；而 1.88.8 这个版本号上游已经发过了，
+# 公共源对重复版本直接报错。内网要的是那个 `.tgz` 本身——按 OFFLINE.md
+# 的写法推进内网源（或拖进离线包快照服务器的 `Add-plugin.cmd`），
+# 市场上的「内网 npm 源」就会把它读成一条可安装的插件。
+#
+# 两条入口，跟 release.yml 一样分「试一下」和「真的发一版」：
+#
+#   push 一个 v* tag → 构建 + 打包 + 建 GitHub Release（带 tarball 与校验和）
+#   workflow_dispatch → 只构建打包，产物是 workflow artifact，不留任何 tag
+#
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 这次出包要验证什么（会显示在运行摘要里）
+        required: false
+        default: ''
+
+permissions:
+  contents: write # 建 Release 需要
+
+jobs:
+  tarball:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      # 和 release.yml 同一道门槛：出得来包，也得过校验。
+      - run: npm run check
+      - run: node scripts/preflight.mjs
+
+      - name: tag must match package.json version
+        if: github.event_name == 'push'
+        run: |
+          PKG=$(node -p "require('./package.json').version")
+          TAG=${GITHUB_REF_NAME#v}
+          if [ "$PKG" != "$TAG" ]; then
+            echo "tag v$TAG != package.json $PKG" >&2
+            echo "改版本号请提交 package.json，不要只打 tag。" >&2
+            exit 1
+          fi
+
+      # --ignore-scripts：上一步 preflight 已经构建过一次，不在同一个 job
+      # 里让 prepack 再构建第二遍。
+      - name: pack the tarball
+        run: |
+          mkdir -p dist
+          npm pack --ignore-scripts --pack-destination dist
+          ls -l dist
+          TARBALL=$(ls dist/*.tgz)
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
+          echo "SHA256=$(sha256sum "$TARBALL" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          echo "SIZE=$(wc -c < "$TARBALL" | tr -d ' ')" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dshmarket-tarball
+          path: dist/*.tgz
+          if-no-files-found: error
+
+      - name: create or refresh the GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BODY="npm 包：\`$TARBALL\`（${SIZE} 字节）
+
+          | 文件 | SHA-256 |
+          | --- | --- |
+          | \`$(basename "$TARBALL")\` | \`$SHA256\` |
+          
+          内网侧装法见 [OFFLINE.md](https://github.com/${{ github.repository }}/blob/main/OFFLINE.md)：把 tarball 推进内网 npm 源，或在市场里作为离线包导入。"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$TARBALL" --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes "$BODY"
+          else
+            gh release create "$GITHUB_REF_NAME" "$TARBALL" \
+              --title "dshmarket ${GITHUB_REF_NAME#v}（内网构建）" \
+              --notes "$BODY"
+          fi
+
+      - name: say what this build is
+        run: |
+          {
+            echo "### $(basename "$TARBALL")"
+            echo ''
+            echo "- 版本：\`$(node -p "require('./package.json').version")\`"
+            echo "- 提交：\`$(git rev-parse --short HEAD)\`"
+            echo "- SHA-256：\`$SHA256\`"
+            echo ''
+            echo '装到内网源：`npm publish "$TARBALL" --registry <内网源>`，'
+            echo '或按 OFFLINE.md 打进离线包。'
+            # 写成 if 而不是 `A && B`：GitHub 的默认 shell 是 bash -e，
+            # 末尾那条短路表达式在 reason 留空时会以 1 退出，把整个步骤记成失败。
+            if [ -n '${{ inputs.reason }}' ]; then echo "原因：${{ inputs.reason }}"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
