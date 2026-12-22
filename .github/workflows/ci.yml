@@ -2,8 +2,19 @@ name: ci
 on:
   push:
     branches: [main]
+    # 仓库现在是 private：GitHub Free 的私有仓库每月只有 2,000 分钟 Actions，
+    # 而这一条流水线跑满约 475 分钟（Windows  lane 按 10 倍计）。纯文档提交
+    # 不改一行代码，不值得再烧一遍。PR 仍然全跑。
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
   workflow_dispatch:
+
+# 同上：一个 ref 上只需要最新那次。三个 push 排队 = 月度的三分之二。
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   # `data/registry-snapshot.json` is a DOWNLOAD, not the catalog (see the
