@@ -90,7 +90,7 @@
 gh release download v1.88.8-intra.1 -R <你的仓库> -p '*.tgz'
 ```
 
-仓库设成了 private：上面这条命令走你已登录的 `gh`，浏览器里的匿名链接打不开（404）。要把包交给内网那边，直接把下载到的 `.tgz` 传过去，别发链接。
+仓库是 public，Release 页面那个链接谁都能下。但内网机器连不到 github.com，所以还是把下下来的 `.tgz` 用你自己的通道传进去，别指望内网那边点链接。
 
 想先看看构建过不过、又不想留标签，就用 workflow_dispatch 空跑一次（产物是 workflow artifact，不建 Release）：
 

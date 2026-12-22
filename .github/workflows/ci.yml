@@ -2,16 +2,16 @@ name: ci
 on:
   push:
     branches: [main]
-    # 仓库现在是 private：GitHub Free 的私有仓库每月只有 2,000 分钟 Actions，
-    # 而这一条流水线跑满约 475 分钟（Windows  lane 按 10 倍计）。纯文档提交
-    # 不改一行代码，不值得再烧一遍。PR 仍然全跑。
+    # 纯文档提交不改一行代码，不值得再跑一整趟 e2e：这一条流水线跑满约 475
+    # 分钟（16 个 Linux job 加 3 个 Windows job，Windows 按 10 倍折算）。仓库
+    # 转私有时这笔钱是真金白银，公开时也是白等十几分钟。PR 仍然全跑。
     paths-ignore:
       - '**.md'
       - 'docs/**'
   pull_request:
   workflow_dispatch:
 
-# 同上：一个 ref 上只需要最新那次。三个 push 排队 = 月度的三分之二。
+# 同上：一个 ref 上只需要最新那次，排队中的旧 run 直接取消。
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
