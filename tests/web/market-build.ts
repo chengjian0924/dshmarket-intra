@@ -70,25 +70,26 @@ export function baseVersion(scaffold: WebScaffold): string {
 }
 
 /**
- * The version build `n` lands as: strictly above `base`, and something npm
- * will take.
+ * The version build `n` lands as: strictly above `base`, in the same channel,
+ * and with a numeric core that moved.
  *
- * The bump belongs in whichever segment carries the ordering. On a plain
- * release that is the patch number. On a prerelease — the internal line is
- * `1.88.8-intra.1` — a patch-only arithmetic reads `Number('8-intra')` as NaN
- * and the tarball arrives as `dshmarket-1.88.NaN.tgz`, which pnpm rejects, so
- * every self-reload case on a host that can swap fails identically; dropping
- * the tag instead (`1.88.9`) would have made the landed build a different
- * release channel from the one under test.
+ * Two ways this went wrong before. Reading the patch out of the whole string
+ * (`base.split('.').map(Number)`) turns `1.88.8-intra.1` into `1.88.NaN` and
+ * pnpm refuses `dshmarket-1.88.NaN.tgz`, so every self-reload case on a host
+ * that can swap fails at install. Bumping only the prerelease tail instead
+ * (`1.88.8-intra.2`) installs fine and still fails: the page decides it is
+ * ahead of the server with compareMarketVersions (src/client/client-version.ts),
+ * which parses `x.y.z` and IGNORES the tag, so a tail bump reads as the version
+ * already running and the stale-server banner under test never appears.
+ *
+ * So: move the patch, keep the tag. `1.88.8-intra.1` lands as `1.88.9-intra.1`,
+ * which is newer by both readings and stays on the channel being tested —
+ * dropping the tag would have switched the build to plain releases.
  */
 export function nextVersion(base: string, n: number): string {
-  const matched = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(base)
+  const matched = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(base)
   if (matched === null) throw new Error(`unrecognised market version: ${base}`)
-  const major = matched[1]!, minor = matched[2]!, patch = matched[3]!, pre = matched[4]
-  if (pre === undefined) return `${major}.${minor}.${String(Number(patch) + n)}`
-  const tail = /(\d+)$/.exec(pre)
-  if (tail === null) return `${major}.${minor}.${patch}-${pre}.${String(n)}`
-  return `${major}.${minor}.${patch}-${pre.slice(0, tail.index)}${String(Number(tail[1]!) + n)}`
+  return `${matched[1]}.${matched[2]}.${String(Number(matched[3]!) + n)}${matched[4] ?? ''}`
 }
 
 /**
