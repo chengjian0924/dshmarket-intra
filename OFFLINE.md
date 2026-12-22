@@ -156,6 +156,11 @@ git tag v1.88.9-intra.1 && git push <remote> main v1.88.9-intra.1
 
 package.yml 会核对标签跟 package.json 里的版本号是否一致，对不上直接失败，错误信息就写着「改版本号请提交 package.json，不要只打 tag」。
 
+推 tag 之前先认一下远端。`release.yml` 的发布作业写着 `if: github.repository == 'dsh-market/dsh-market'`，只有那个仓库里的 `v*` 标签才会真的 `npm publish` 到公网 npm。于是两件事：
+
+- 在内网仓库上打 tag 只留 GitHub Release 和 `package.yml` 的 tarball 工件，`publish` 作业是 **skipped**——公网 npm 不会被动。这是设计，不是工作流坏了。
+- 别把 tag 推到 `dsh-market/dsh-market`，那是上游，会把内网版本号发到公网去。本机 origin 的 push 地址已经写成 `DISABLED_do_not_push`，`git push origin …` 会直接报错；但这条保护**只在本地配置里**，重新克隆就没有，换机器要重新设：`git remote set-url --push origin DISABLED_do_not_push`。
+
 ---
 
 ## 内网侧步骤
