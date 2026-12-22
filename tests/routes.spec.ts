@@ -15,17 +15,23 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dump } from 'js-yaml'
-import { mountMarketRoutes, type MarketHost } from '../src/routes.ts'
-import { sameOrigin } from '../src/http.ts'
-import { readMarketState, writeMarketState } from '../src/hot.ts'
-import { configurePersistentLog, readPersistentLog } from '../src/log.ts'
+import { mountMarketRoutes, routeErrorLogDetail, type MarketConfig, type MarketHost } from '../src/routes.ts'
+import { sameOrigin, setRequestGateSource, setTrustedHostsSource } from '../src/http.ts'
+import { clearBrokenPluginState, readMarketState, writeMarketState } from '../src/hot.ts'
+import { configurePersistentLog, logEvent, readPersistentLog } from '../src/log.ts'
 import * as orderApi from '../src/order.ts'
 import * as registryApi from '../src/registry.ts'
+import * as catalogsApi from '../src/catalogs.ts'
+import * as policyApi from '../src/policy.ts'
+import { gzipSync } from 'node:zlib'
+// @ts-expect-error -- plain .mjs script, no types
+import { makeTar } from '../scripts/offline-pack.mjs'
+import * as netApi from '../src/net.ts'
 import { DiscoveryManifestIndex } from '../src/discovery-compatibility.ts'
 import type { PluginCommandRuntime } from '../src/dsh-cli.ts'
 
@@ -41,7 +47,7 @@ const HOST = '127.0.0.1:3080'
  * Mount the market routes against a stub host. The returned `routes` map is
  * keyed by path so tests can invoke each handler directly.
  */
-function mount(commandRuntime?: PluginCommandRuntime): { host: MarketHost; routes: Map<string, RouteHandler> } {
+function mount(commandRuntime?: PluginCommandRuntime, config: Partial<MarketConfig> = {}): { host: MarketHost; routes: Map<string, RouteHandler> } {
   const routes = new Map<string, RouteHandler>()
   const host: MarketHost = {
     webServer: {
@@ -59,7 +65,7 @@ function mount(commandRuntime?: PluginCommandRuntime): { host: MarketHost; route
   // whatever machine runs the suite. Two tests here put a DIRECTORY at that
   // path on purpose (an unreadable state file), and the probe's write landed
   // in the middle of them — an EEXIST nobody could reproduce locally (#1144).
-  mountMarketRoutes(host, { profile: 'web', region: 'global' }, commandRuntime)
+  mountMarketRoutes(host, { profile: 'web', region: 'global', ...config }, commandRuntime)
   return { host, routes }
 }
 
@@ -105,6 +111,8 @@ interface RequestOpts {
   body?: unknown
   /** Verbatim body bytes (malformed JSON / empty stream cases). */
   rawBody?: string
+  /** Binary body (an uploaded archive). */
+  rawBytes?: Buffer
   /** Peer address the download/restart fences read; loopback unless a test says otherwise. */
   remoteAddress?: string
 }
@@ -115,7 +123,8 @@ function makeRequest(opts: RequestOpts): IncomingMessage {
   if (opts.origin !== undefined) headers.origin = opts.origin
   if (opts.host !== undefined) headers.host = opts.host
   const chunks: Buffer[] = []
-  if (opts.rawBody !== undefined) chunks.push(Buffer.from(opts.rawBody))
+  if (opts.rawBytes !== undefined) chunks.push(opts.rawBytes)
+  else if (opts.rawBody !== undefined) chunks.push(Buffer.from(opts.rawBody))
   else if (opts.body !== undefined) chunks.push(Buffer.from(JSON.stringify(opts.body)))
   const request = {
     method: opts.method,
@@ -348,9 +357,161 @@ describe('body validation — 400 contracts', () => {
       lookup.mockClear()
       const foreign = await hit(routes, '/dsh-market/discovery-compatibility',
         post('/dsh-market/discovery-compatibility', { packages: [], entries: ['https://github.com/other/unlisted'] }))
-      expect(foreign.status).toBe(400)
+      expect(foreign.status).toBe(200)
+      expect(jsonBody(foreign).plugins).toEqual({
+        'https://github.com/other/unlisted': expect.objectContaining({ basis: 'unavailable', catalogChanged: true }),
+      })
       expect(lookup).not.toHaveBeenCalled()
     } finally { registry.mockRestore(); lookup.mockRestore() }
+  })
+
+  it('keeps valid npm and GitHub results when another GitHub entry left the catalog', async () => {
+    const current = { name: 'Current', owner: 'acme', url: 'https://github.com/acme/current',
+      category: 'workflow', description: {}, install: '', added: '2026-11-13' }
+    const removed = 'https://github.com/acme/removed'
+    const registry = vi.spyOn(registryApi, 'loadRegistry').mockResolvedValue({
+      updated: '2026-11-13', count: 1, categories: {}, plugins: [current],
+    })
+    const facts = { version: '1.0.0', enginesDsh: '^0.1.0', peerDependencies: {} }
+    const npm = vi.spyOn(netApi, 'marketFetch').mockResolvedValue(Response.json({ version: '1.0.0', engines: { dsh: '^0.1.0' } }))
+    // The index captures its fetcher when the route is mounted.
+    const testRoutes = mount().routes
+    const github = vi.spyOn(DiscoveryManifestIndex.prototype, 'lookupGitHub').mockResolvedValue({ [current.url]: facts })
+    try {
+      const path = '/dsh-market/discovery-compatibility'
+      const result = await hit(testRoutes, path, post(path, { packages: ['plugin-a'], entries: [removed, current.url] }))
+      expect(result.status).toBe(200)
+      expect(jsonBody(result).plugins).toMatchObject({
+        'plugin-a': { basis: 'manifest', requirement: '^0.1.0' },
+        [current.url]: { basis: 'manifest', requirement: '^0.1.0' },
+        [removed]: { status: 'unknown', basis: 'unavailable', catalogChanged: true },
+      })
+      expect(github).toHaveBeenCalledWith([current])
+      expect(npm).toHaveBeenCalledOnce()
+    } finally { registry.mockRestore(); npm.mockRestore(); github.mockRestore() }
+  })
+
+  it('matches discovery npm results to the advertised version despite a warm latest cache', async () => {
+    const npm = vi.spyOn(netApi, 'marketFetch').mockImplementation(async url => Response.json({
+      version: url.endsWith('/2.0.0') ? '2.0.0' : '1.0.0',
+      engines: { dsh: url.endsWith('/2.0.0') ? '>=0.2.0' : '^0.1.0' },
+    }))
+    const testRoutes = mount().routes
+    try {
+      const path = '/dsh-market/discovery-compatibility'
+      await hit(testRoutes, path, post(path, { packages: ['plugin-a'] }))
+      const body = { packages: ['plugin-a'], versions: { 'plugin-a': '2.0.0' } }
+      const result = await hit(testRoutes, path, post(path, body))
+      expect(result.status).toBe(200)
+      expect(jsonBody(result).plugins).toMatchObject({ 'plugin-a': { basis: 'manifest', requirement: '>=0.2.0' } })
+      await hit(testRoutes, path, post(path, body))
+      expect(npm.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(['/plugin-a/latest', '/plugin-a/2.0.0'])
+    } finally { npm.mockRestore() }
+  })
+
+  it('answers independent npm queries while the GitHub catalog is unreachable', async () => {
+    const url = 'https://github.com/acme/plugin-a'
+    const registry = vi.spyOn(registryApi, 'loadRegistry').mockRejectedValue(new Error('catalog offline'))
+    const npm = vi.spyOn(netApi, 'marketFetch').mockResolvedValue(Response.json({ version: '1.0.0' }))
+    const testRoutes = mount().routes
+    const github = vi.spyOn(DiscoveryManifestIndex.prototype, 'lookupGitHub')
+    try {
+      const path = '/dsh-market/discovery-compatibility'
+      const result = await hit(testRoutes, path, post(path, { packages: ['plugin-a'], entries: [url] }))
+      expect(result.status).toBe(200)
+      expect(jsonBody(result).plugins).toMatchObject({
+        'plugin-a': { basis: 'undeclared' },
+        [url]: { status: 'unknown', basis: 'unavailable', retryAfterMs: 30_000 },
+      })
+      expect(github).not.toHaveBeenCalled()
+    } finally { registry.mockRestore(); npm.mockRestore(); github.mockRestore() }
+  })
+
+  it('keeps a mismatched npm response unavailable until its retry deadline', async () => {
+    const npm = vi.spyOn(netApi, 'marketFetch').mockResolvedValue(Response.json({ version: '1.0.0', engines: { dsh: '^0.1.0' } }))
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      const testRoutes = mount().routes
+      const path = '/dsh-market/discovery-compatibility'
+      const body = { packages: ['plugin-a'], versions: { 'plugin-a': '2.0.0' } }
+      const failed = await hit(testRoutes, path, post(path, body))
+      expect(jsonBody(failed).plugins).toMatchObject({
+        'plugin-a': { status: 'unknown', basis: 'unavailable', retryAfterMs: 300_000 },
+      })
+      npm.mockResolvedValue(Response.json({ version: '2.0.0', engines: { dsh: '>=0.2.0' } }))
+      now.mockReturnValue(2_000)
+      const cooling = await hit(testRoutes, path, post(path, body))
+      expect(jsonBody(cooling).plugins).toMatchObject({ 'plugin-a': { basis: 'unavailable', retryAfterMs: 299_000 } })
+      expect(npm).toHaveBeenCalledOnce()
+      now.mockReturnValue(301_000)
+      const recovered = await hit(testRoutes, path, post(path, body))
+      expect(jsonBody(recovered).plugins).toMatchObject({ 'plugin-a': { basis: 'manifest', requirement: '>=0.2.0' } })
+      expect(npm).toHaveBeenCalledTimes(2)
+    } finally { npm.mockRestore(); now.mockRestore() }
+  })
+
+  it('keeps catalog pages in order and on the generation that supplied their first page', async () => {
+    const path = '/dsh-market/registry'
+    const plugins = Array.from({ length: 513 }, (_, i) => ({
+      npm: `plugin-${i}`, name: `Plugin ${i}`, owner: 'acme', url: `https://github.com/acme/plugin-${i}`,
+      category: 'workflow', description: {}, install: '', added: '2026-11-13',
+    }))
+    const original = { updated: 'first', count: plugins.length, categories: {}, plugins }
+    const registry = vi.spyOn(registryApi, 'loadRegistry').mockResolvedValue(original)
+    const read = (query = '') => hit(routes, path, { method: 'GET', url: path + query, host: HOST })
+    try {
+      expect(jsonBody(await read()).registry).toEqual(original)
+      const first = jsonBody(await read('?page=0'))
+      expect(first).toMatchObject({ page: 0, pages: 3, snapshot: expect.any(String) })
+      const validations = registry.mock.calls.length
+      const warmFirst = jsonBody(await read('?page=0'))
+      // Every new page-zero request still revalidates the source. Only a
+      // confirmed identical server catalog object reuses the paging token.
+      expect(registry.mock.calls.length).toBe(validations + 1)
+      expect(warmFirst).toEqual(first)
+      const next = { ...original, updated: 'next', plugins: [...plugins].reverse() }
+      registry.mockResolvedValue(next)
+      const newer = jsonBody(await read('?page=0'))
+      expect(newer.snapshot).not.toBe(first.snapshot)
+      expect(newer.registry).toMatchObject({ updated: 'next' })
+      const second = jsonBody(await read(`?page=1&snapshot=${first.snapshot}`))
+      const last = jsonBody(await read(`?page=2&snapshot=${first.snapshot}`))
+      expect(first.registry).toMatchObject({ updated: 'first', plugins: plugins.slice(0, 256) })
+      expect(second.registry).toMatchObject({ updated: 'first', plugins: plugins.slice(256, 512) })
+      expect(last.registry).toMatchObject({ updated: 'first', plugins: plugins.slice(512) })
+      expect((await read('?page=1&snapshot=unknown')).status).toBe(409)
+      expect((await read(`?page=3&snapshot=${first.snapshot}`)).status).toBe(400)
+    } finally { registry.mockRestore() }
+  })
+
+  it('identifies the GitHub release displayed by the catalog and rejects a changed revision per item', async () => {
+    const url = 'https://github.com/acme/plugin-a'
+    const tarball = `${url}/releases/download/v1.0.0/plugin.tgz`
+    const entry = { name: 'Plugin A', owner: 'acme', url, tarball,
+      category: 'workflow', description: {}, install: '', added: '2026-11-13',
+      releaseManifest: { tarball, checkedAt: '2026-11-13T00:00:00Z', version: '1.0.0', enginesDsh: '^0.1.0', peerDependencies: {} } }
+    const catalog = { updated: '2026-11-13', count: 1, categories: {}, plugins: [entry] }
+    const registry = vi.spyOn(registryApi, 'loadRegistry').mockResolvedValue(catalog)
+    const github = vi.spyOn(DiscoveryManifestIndex.prototype, 'lookupGitHub')
+    try {
+      const catalogPath = '/dsh-market/registry'
+      const path = '/dsh-market/discovery-compatibility'
+      const response = await hit(routes, catalogPath, { method: 'GET', url: catalogPath, host: HOST })
+      const first = jsonBody(response).registry as { plugins: Array<{ compatibilityRevision?: string }> }
+      const revision = first.plugins[0]?.compatibilityRevision
+      expect(revision).toMatch(/^[a-f0-9]{64}$/)
+      const lookupBody = { packages: [], entries: [url], githubRevisions: { [url]: revision } }
+      const matching = await hit(routes, path, post(path, lookupBody))
+      expect(jsonBody(matching).plugins).toMatchObject({ [url]: { basis: 'manifest', requirement: '^0.1.0' } })
+      registry.mockResolvedValue({ ...catalog, plugins: [{ ...entry, releaseManifest: { ...entry.releaseManifest, checkedAt: '2026-11-14T00:00:00Z' } }] })
+      const rechecked = await hit(routes, catalogPath, { method: 'GET', url: catalogPath, host: HOST })
+      expect(jsonBody(rechecked).registry).toMatchObject({ plugins: [{ compatibilityRevision: revision }] })
+      registry.mockResolvedValue({ ...catalog, plugins: [{ ...entry, releaseManifest: { ...entry.releaseManifest, enginesDsh: '>=0.2.0' } }] })
+      const changed = await hit(routes, path, post(path, lookupBody))
+      expect(changed.status).toBe(200)
+      expect(jsonBody(changed).plugins).toMatchObject({ [url]: { basis: 'unavailable', catalogChanged: true } })
+      expect(github).not.toHaveBeenCalled()
+    } finally { registry.mockRestore(); github.mockRestore() }
   })
 
   it('bounds mixed GitHub/npm batches and refuses non-GitHub manifest URLs before lookup', async () => {
@@ -359,6 +520,21 @@ describe('body validation — 400 contracts', () => {
       const res = await hit(routes, '/dsh-market/discovery-compatibility',
         post('/dsh-market/discovery-compatibility', { packages: ['plugin-a'], entries }))
       expect(res.status).toBe(400)
+    }
+  })
+
+  it('refuses invalid discovery hints and hints for items outside the batch', async () => {
+    const path = '/dsh-market/discovery-compatibility'
+    const url = 'https://github.com/acme/plugin-a'
+    for (const hints of [
+      { versions: { 'plugin-a': 'latest' } },
+      { versions: { 'plugin-a': '2.0.0\n' } },
+      { versions: { 'plugin-b': '2.0.0' } },
+      { githubRevisions: { [url]: 'untrusted revision' } },
+      { githubRevisions: { 'https://github.com/acme/other': 'a'.repeat(64) } },
+    ]) {
+      const response = await hit(routes, path, post(path, { packages: ['plugin-a'], entries: [url], ...hints }))
+      expect(response.status).toBe(400)
     }
   })
 
@@ -585,6 +761,163 @@ describe('GET /dsh-market/installed — local repository evidence', () => {
   })
 })
 
+describe('GET /dsh-market/installed — #1367 host-provided client packages', () => {
+  const installedPath = '/dsh-market/installed'
+  const hostPackage = '@deepseek-ai/dsh-client-ui-goal'
+  const plainPackage = '@deepseek-ai/dsh-client-ui-dockkit'
+
+  function activationOf(res: { body?: unknown }): Record<string, { hostProvided?: string }> {
+    return (jsonBody(res) as { activation: Record<string, { hostProvided?: string }> }).activation
+  }
+
+  /** Profile whose dependencies carry the host's own client packages, as pnpm writes them. */
+  function writeHostPeerProfile(): void {
+    writeProfile(['@deepseek-ai/dsh-web-app'])
+    writeBundle('@deepseek-ai/dsh-web-app', {
+      entries: [
+        { id: 'web-app-entry', name: '@deepseek-ai/dsh-web-app' },
+        { id: 'goal', name: hostPackage },
+      ],
+    })
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+      dependencies: Record<string, string>
+    }
+    for (const name of [hostPackage, plainPackage]) manifest.dependencies[name] = '^1.0.0'
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest, null, 2))
+    const goalDir = join(dir, 'node_modules', hostPackage)
+    mkdirSync(goalDir, { recursive: true })
+    writeFileSync(join(goalDir, 'package.json'), JSON.stringify({
+      name: hostPackage, version: '1.0.0', dsh: { client: { inject: [] } },
+    }, null, 2))
+    const plainDir = join(dir, 'node_modules', plainPackage)
+    mkdirSync(plainDir, { recursive: true })
+    writeFileSync(join(plainDir, 'package.json'), JSON.stringify({
+      name: plainPackage, version: '1.0.0',
+    }, null, 2))
+  }
+
+  it('names the bundle that mounts a host peer, so the card list can fold it out', async () => {
+    // Every plugin with a `@deepseek-ai/dsh-client-*` peer makes pnpm write the
+    // host's own client packages into the profile. The host's web-app bundle
+    // mounts those same packages under its own row ids, so they are not the
+    // user's plugins: a card for one offers 停用/卸载 for something the profile
+    // does not decide whether to load (the boot mounts no shim over it either,
+    // #1137). The flag is set from bundle ownership, so it holds for the live
+    // state these read as on a running host as well as for the inert one a
+    // test host produces.
+    writeHostPeerProfile()
+
+    const res = await hit(routes, installedPath, { method: 'GET', url: installedPath })
+    expect(res.status).toBe(200)
+    const activation = activationOf(res)
+    expect(activation[hostPackage]?.hostProvided).toBe('@deepseek-ai/dsh-web-app')
+    // Ownership is the criterion, not the scope: a host-scope package no
+    // bundle mounts or declares keeps its own card.
+    expect(activation[plainPackage]?.hostProvided).toBeUndefined()
+  })
+
+  it('never marks the market itself, which its own bundle patch names', async () => {
+    writeStandardProfile()
+    writeBundle('dshmarket', { entries: [{ id: 'market', name: 'dshmarket' }] })
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+      dependencies: Record<string, string>
+      dsh: { profile: { bundles: string[] } }
+    }
+    manifest.dependencies.dshmarket = '^1.0.0'
+    manifest.dsh.profile.bundles = [...manifest.dsh.profile.bundles, 'dshmarket']
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest, null, 2))
+
+    const res = await hit(routes, installedPath, { method: 'GET', url: installedPath })
+    expect(res.status).toBe(200)
+    expect(activationOf(res).dshmarket?.hostProvided).toBeUndefined()
+  })
+
+  it('never folds out a community bundle the user composed', async () => {
+    // Every community bundle names ITSELF in its own patch, so an owner map
+    // built from the whole `dsh.profile.bundles` list answers "provided by
+    // dsh-loop" for dsh-loop itself — and the card list then drops every
+    // plugin the user installed. Ownership has to mean "the host ships it".
+    writeProfile(['@deepseek-ai/dsh-base', 'dsh-loop', 'dsh-context'])
+    writeBundle('@deepseek-ai/dsh-base', {
+      entries: [{ id: 'base-entry', name: '@deepseek-ai/dsh-base' }],
+    })
+    writeBundle('dsh-loop', { entries: [{ id: 'dsh-loop', name: 'dsh-loop' }] })
+    writeBundle('dsh-context', { entries: [{ id: 'dsh-context', name: 'dsh-context' }] })
+
+    const res = await hit(routes, installedPath, { method: 'GET', url: installedPath })
+    expect(res.status).toBe(200)
+    const activation = activationOf(res)
+    expect(activation['dsh-loop']?.hostProvided).toBeUndefined()
+    expect(activation['dsh-context']?.hostProvided).toBeUndefined()
+  })
+})
+
+describe('GET /dsh-market/installed — #1147 local description', () => {
+  const installedPath = '/dsh-market/installed'
+
+  it('returns only the installed packages’ own descriptions, keyed by dependency name', async () => {
+    const spec = 'https://github.com/local/session-folders/releases/download/v0.4.1/plugin.tgz'
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: {
+      'dsh-session-folders': spec,
+      '@local/alias': '^1.0.0',
+    } }))
+    for (const [name, manifest] of Object.entries({
+      'dsh-session-folders': { name: 'dsh-session-folders', version: '0.4.1', description: '  整理会话文件夹  ', repository: 'github:upstream/not-the-installed-source' },
+      '@local/alias': { name: '@upstream/actual-name', version: '1.0.0', description: 'An aliased local plugin', unrelatedPrivateSetting: 'must-not-be-exported' },
+      'undeclared-package': { name: 'undeclared-package', version: '1.0.0', description: 'Not a profile dependency' },
+    })) {
+      const pkgDir = join(dir, 'node_modules', name)
+      mkdirSync(pkgDir, { recursive: true })
+      writeFileSync(join(pkgDir, 'package.json'), JSON.stringify(manifest))
+    }
+
+    const res = await hit(routes, installedPath, { method: 'GET', url: installedPath })
+    expect(res.status).toBe(200)
+    expect(jsonBody(res).descriptions).toEqual({
+      'dsh-session-folders': '整理会话文件夹',
+      '@local/alias': 'An aliased local plugin',
+    })
+    expect(jsonBody(res).installed).toEqual({ 'dsh-session-folders': spec, '@local/alias': '^1.0.0' })
+    // Description is display metadata, never a reason to trust the package's
+    // repository field over the source actually installed (#580 / #1147).
+    expect(jsonBody(res).repoIdentities).toMatchObject({ 'dsh-session-folders': ['local/session-folders'] })
+    expect(res.body).not.toContain('must-not-be-exported')
+  })
+
+  it('omits missing, blank or non-string descriptions and tolerates unreadable manifests', async () => {
+    const descriptions: Record<string, unknown> = {
+      absent: undefined, blank: ' \n\t ', object: { en: 'Not a package.json string' },
+      array: ['Not a package.json string'], number: 42, nil: null,
+    }
+    writeProfile([...Object.keys(descriptions), 'unreadable', 'missing'])
+    for (const [name, description] of Object.entries(descriptions)) {
+      const pkgDir = join(dir, 'node_modules', name)
+      mkdirSync(pkgDir, { recursive: true })
+      writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name, version: '1.0.0', description }))
+    }
+    mkdirSync(join(dir, 'node_modules', 'unreadable'), { recursive: true })
+    writeFileSync(join(dir, 'node_modules', 'unreadable', 'package.json'), '{not json')
+
+    const res = await hit(routes, installedPath, { method: 'GET', url: installedPath })
+    expect(res.status).toBe(200)
+    expect(jsonBody(res).descriptions).toEqual({})
+  })
+
+  it('rereads edited descriptions and drops removed packages on refresh', async () => {
+    writeProfile(['local-plugin'])
+    const pkgDir = join(dir, 'node_modules', 'local-plugin')
+    mkdirSync(pkgDir, { recursive: true })
+    const manifestPath = join(pkgDir, 'package.json')
+    const readDescriptions = async () => jsonBody(await hit(routes, installedPath, { method: 'GET', url: installedPath })).descriptions
+    writeFileSync(manifestPath, JSON.stringify({ name: 'local-plugin', version: '1.0.0', description: 'First description' }))
+    expect(await readDescriptions()).toEqual({ 'local-plugin': 'First description' })
+    writeFileSync(manifestPath, JSON.stringify({ name: 'local-plugin', version: '1.0.1', description: 'Updated description' }))
+    expect(await readDescriptions()).toEqual({ 'local-plugin': 'Updated description' })
+    writeProfile([])
+    expect(await readDescriptions()).toEqual({})
+  })
+})
+
 describe('GET /dsh-market/backup — a failure says why (#55)', () => {
   // kettly1260 hit "Error: HTTP 500" and asked how to find out more: the route
   // did answer with the reason, the client threw it away. Both ends are
@@ -610,6 +943,119 @@ describe('GET /dsh-market/backup — a failure says why (#55)', () => {
     const res = await hit(routes, '/dsh-market/backup', { method: 'GET', url: '/dsh-market/backup', host: HOST })
     expect(res.status).toBe(200)
     expect(JSON.parse(res.body).files.length).toBeGreaterThan(0)
+  })
+})
+
+describe('POST /dsh-market/startup-repair/dismiss (#1333)', () => {
+  const path = '/dsh-market/startup-repair/dismiss'
+  const body = { name: '@example/plugin', repairId: 'older-repair' }
+  const report = { id: 'boot', revision: 2, checking: false, entries: [] }
+
+  it('returns the current report after passing the exact record identity to Desktop', async () => {
+    const dismissStartupRepair = vi.fn()
+    const startupRepair = vi.fn(() => report)
+    const desktop = mount(undefined, { startupRepair, dismissStartupRepair }).routes
+    const response = await hit(desktop, path, post(path, body))
+    expect(response.status).toBe(200)
+    expect(response.json()).toEqual({ ok: true, startupRepair: report })
+    expect(dismissStartupRepair).toHaveBeenCalledWith(body.name, body.repairId)
+    expect(dismissStartupRepair).toHaveBeenCalledBefore(startupRepair)
+  })
+
+  it('checks the method, origin, host capability and record identity before dismissal', async () => {
+    const dismissStartupRepair = vi.fn()
+    const desktop = mount(undefined, { startupRepair: () => report, dismissStartupRepair }).routes
+    expect((await hit(routes, path, post(path, body))).status).toBe(404)
+    const get = await hit(desktop, path, { method: 'GET', url: path })
+    expect(get.status).toBe(405)
+    expect(get.headers.allow).toBe('POST')
+    expect((await hit(desktop, path, { ...post(path, body), origin: 'http://other.example' })).status).toBe(403)
+    for (const invalid of [null, { ...body, name: '../plugin' }, { ...body, repairId: ' ' }, { name: body.name }]) {
+      expect((await hit(desktop, path, post(path, invalid))).status).toBe(400)
+    }
+    expect(dismissStartupRepair).not.toHaveBeenCalled()
+  })
+})
+
+describe('POST /dsh-market/remove-declaration (#1278)', () => {
+  const path = '/dsh-market/remove-declaration'
+
+  it('drops both declarations, keeps patch rows and package files, and records the removal across restart', async () => {
+    writeProfile(['missing-plugin', 'other-plugin'])
+    writeBundle('missing-plugin', { entries: [] })
+    const leftover = join(dir, 'node_modules', 'missing-plugin', 'package.json')
+    const patch = join(dir, 'cordis.patch.yml')
+    const patchText = '- insert:\n    - id: missing-row\n      name: missing-plugin\n'
+    writeFileSync(patch, patchText)
+    writeMarketState(dir, { disabled: new Set(['missing-plugin', 'other-plugin']), groups: {}, groupOrder: [] })
+    const commands = vi.fn<PluginCommandRuntime['runPlugin']>()
+    routes = mount({ runPlugin: commands } as PluginCommandRuntime).routes
+
+    const res = await hit(routes, path, post(path, { name: 'missing-plugin' }))
+    expect(res.status).toBe(200)
+    expect(res.json()).toEqual({ ok: true, dropped: true, patchRowsLeft: true })
+    expect(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))).toEqual({
+      name: 'web-profile', dependencies: { 'other-plugin': '^1.0.0' },
+      dsh: { profile: { bundles: ['other-plugin'] } },
+    })
+    expect(readFileSync(patch, 'utf8')).toBe(patchText)
+    expect(existsSync(leftover)).toBe(true)
+    expect(commands).not.toHaveBeenCalled()
+    expect(readMarketState(dir).disabled).toEqual(new Set(['other-plugin']))
+    const installedPath = '/dsh-market/installed'
+    const installed = await hit(mount().routes, installedPath, { method: 'GET', url: installedPath })
+    expect(jsonBody(installed).brokenPlugins).toEqual({
+      'missing-plugin': { spec: '^1.0.0', reason: 'declaration-removed', at: expect.any(String) },
+    })
+    expect((await hit(routes, path, post(path, { name: 'missing-plugin' }))).status).toBe(400)
+  })
+
+  it('allows a bundle-only declaration and directs loadable plugins to Uninstall', async () => {
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      dependencies: { 'live-plugin': '^2.0.0' },
+      dsh: { profile: { bundles: ['bundle-only', 'live-plugin'] } },
+    }))
+    const live = join(dir, 'node_modules', 'live-plugin')
+    mkdirSync(live, { recursive: true })
+    writeFileSync(join(live, 'package.json'), JSON.stringify({ name: 'live-plugin', main: 'index.js' }))
+    writeFileSync(join(live, 'index.js'), '')
+    const conflict = await hit(routes, path, post(path, { name: 'live-plugin' }))
+    expect(conflict.status).toBe(409)
+    expect(jsonBody(conflict).error).toMatch(/uninstall.*卸载/i)
+
+    expect((await hit(routes, path, post(path, { name: 'bundle-only' }))).status).toBe(200)
+    expect(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))).toEqual({
+      dependencies: { 'live-plugin': '^2.0.0' }, dsh: { profile: { bundles: ['live-plugin'] } },
+    })
+    expect(readMarketState(dir).brokenPlugins).toMatchObject({ 'bundle-only': { spec: '', reason: 'declaration-removed' } })
+  })
+
+  it('requires a same-origin POST and refuses invalid names and the market itself', async () => {
+    writeProfile(['dsh-market', 'dshmarket', '@deepseek-ai/dsh-base'])
+    const manifest = join(dir, 'package.json')
+    const before = readFileSync(manifest, 'utf8')
+    const get = await hit(routes, path, { method: 'GET', url: path })
+    expect(get.status).toBe(405)
+    expect(get.headers.allow).toBe('POST')
+    expect((await hit(routes, path, { ...post(path, { name: 'dshmarket' }), origin: 'https://other.example' })).status).toBe(403)
+    for (const body of [null, {}, { name: '../plugin' }, { name: 'dsh-market' }, { name: 'dshmarket' }, { name: '@deepseek-ai/dsh-base' }]) {
+      expect((await hit(routes, path, post(path, body))).status).toBe(400)
+    }
+    expect(readFileSync(manifest, 'utf8')).toBe(before)
+  })
+
+  it('restores the declarations if the removal notice cannot be saved', async () => {
+    writeProfile(['missing-plugin'])
+    const statePath = join(dir, '.dsh-market', 'state.json')
+    mkdirSync(statePath, { recursive: true })
+
+    expect((await hit(routes, path, post(path, { name: 'missing-plugin' }))).status).toBe(500)
+    expect(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))).toMatchObject({
+      dependencies: { 'missing-plugin': '^1.0.0' },
+      dsh: { profile: { bundles: ['missing-plugin'] } },
+    })
+    rmdirSync(statePath)
+    expect((await hit(routes, path, post(path, { name: 'missing-plugin' }))).status).toBe(200)
   })
 })
 
@@ -1394,5 +1840,814 @@ describe('/dsh-market/npm-registry', () => {
     } finally {
       delete process.env.DSHM_NPM_MIRROR
     }
+  })
+})
+describe('boot work started on a context the host has replaced (#1277)', () => {
+  /**
+   * A host whose `loader` goes away the way a disposed context does: cordis
+   * throws from the property accessor, not from `entries()` — the injected
+   * context declares `loader`, and no live fiber in its chain provides it any
+   * more. The mount itself needs the loader, so the context is only lost
+   * afterwards, which is the shape of the report: the market mounts, then the
+   * host re-provisions a service, refreshes every fiber that injects it, and
+   * the boot pass keeps running on the context that refresh disposed.
+   */
+  function mountOnContextThatDiesAfterMount(): { loseContext: () => void } {
+    let alive = true
+    const host = {
+      webServer: { register: () => () => undefined },
+      get loader(): { entries(): [] } {
+        if (!alive) throw new Error('cannot get required service "loader" in inactive context')
+        return { entries: () => [] }
+      },
+      plugin: () => ({ await: async () => undefined, dispose: async () => undefined }),
+    } as unknown as MarketHost
+    mountMarketRoutes(host, { profile: 'web', region: 'global' })
+    return { loseContext: () => { alive = false } }
+  }
+
+  it('records why the disable-list replay stopped instead of rejecting out of the boot chain', async () => {
+    writeStandardProfile()
+    writeMarketState(dir, { disabled: new Set(['alpha', 'beta']), groups: {}, groupOrder: [] })
+    mountOnContextThatDiesAfterMount().loseContext()
+    // The boot pass is a detached promise: give its microtasks their turn.
+    await tick()
+    await tick()
+    // The market persists its own log beside the state it just replayed. The
+    // line names the package it stopped at and why; the quotes around the
+    // service name are JSON-escaped by the log's own sanitizer.
+    const logged = readPersistentLog(join(dir, '.dsh-market', 'log.ndjson')).join('\n')
+    expect(logged).toContain('boot replay stopped while replaying alpha')
+    expect(logged).toContain('inactive context')
+    // A stopped pass leaves the list exactly as it found it: the next boot —
+    // or the instance that replaced this one — still has both names to apply.
+    expect([...readMarketState(dir).disabled].sort()).toEqual(['alpha', 'beta'])
+  })
+})
+
+describe('anonymous usage count route', () => {
+  it('reads the default, saves the switch, and keeps the rest of the file', async () => {
+    expect(jsonBody(await hit(routes, '/dsh-market/telemetry', { method: 'GET', url: '/dsh-market/telemetry' }))).toEqual({ enabled: true })
+    const file = join(tmp, 'dsh-market', 'telemetry.json')
+    mkdirSync(join(tmp, 'dsh-market'), { recursive: true })
+    writeFileSync(file, JSON.stringify({ id: 'a'.repeat(32), lastDay: '2026-01-01', enabled: true }))
+    const res = await hit(routes, '/dsh-market/telemetry', post('/dsh-market/telemetry', { enabled: false }))
+    expect(res.status).toBe(200)
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ id: 'a'.repeat(32), lastDay: '2026-01-01', enabled: false })
+    expect(jsonBody(await hit(routes, '/dsh-market/telemetry', { method: 'GET', url: '/dsh-market/telemetry' }))).toEqual({ enabled: false })
+  })
+
+  it('refuses a cross-origin write, a non-boolean, and other methods', async () => {
+    const cross = await hit(routes, '/dsh-market/telemetry', { method: 'POST', url: '/dsh-market/telemetry', origin: 'http://evil.example', host: HOST, body: { enabled: false } })
+    expect(cross.status).toBe(403)
+    expect((await hit(routes, '/dsh-market/telemetry', post('/dsh-market/telemetry', { enabled: 'no' }))).status).toBe(400)
+    const del = await hit(routes, '/dsh-market/telemetry', { method: 'DELETE', url: '/dsh-market/telemetry' })
+    expect(del.status).toBe(405)
+    expect(del.headers.allow).toBe('GET, POST')
+  })
+})
+
+// --- catalogs: the settings list, add and remove ------------------------------
+
+describe('plugin catalogs routes', () => {
+  const PRIVATE = {
+    updated: '2026-09-01',
+    label: 'Acme',
+    plugins: [{ name: 'badge', url: 'https://repo.acme/badge', category: 'hr', npm: '@acme/badge', description: 'Badge' }],
+  }
+  const catalogFile = (name = 'plugins.json', doc: unknown = PRIVATE): string => {
+    const path = join(tmp, name)
+    writeFileSync(path, typeof doc === 'string' ? doc : JSON.stringify(doc))
+    return path
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    delete process.env.DSH_MARKET_POLICY
+    policyApi.resetPolicyCache()
+    catalogsApi.setUserCatalogs([])
+  })
+
+  const policy = (doc: unknown): void => {
+    const path = join(tmp, 'policy.json')
+    writeFileSync(path, JSON.stringify(doc))
+    process.env.DSH_MARKET_POLICY = path
+    policyApi.resetPolicyCache()
+  }
+
+  it('reports nothing to load and offers adding, for someone who configured nothing', async () => {
+    const registry = vi.spyOn(registryApi, 'loadRegistry')
+    const res = await hit(routes, '/dsh-market/catalogs', { method: 'GET', url: '/dsh-market/catalogs' })
+    expect(res.status).toBe(200)
+    expect(jsonBody(res)).toMatchObject({ sources: [], userCatalogsAllowed: true, publicCatalog: { enabled: true, locked: false }, problems: [] })
+    // nothing is configured, so nothing is fetched just to draw the list
+    expect(registry).not.toHaveBeenCalled()
+  })
+
+  it('adds a catalog only after reading it once, saves it, and a second add of the same one is refused', async () => {
+    const file = catalogFile()
+    const added = await hit(routes, '/dsh-market/catalogs/add', post('/dsh-market/catalogs/add', { source: file }))
+    expect(added.status).toBe(200)
+    expect(jsonBody(added)).toMatchObject({ ok: true, count: 1, label: { en: 'Acme' } })
+    expect(readMarketState(dir).userCatalogs).toEqual([{ id: expect.stringMatching(/^user-/), file }])
+    const again = await hit(routes, '/dsh-market/catalogs/add', post('/dsh-market/catalogs/add', { source: file }))
+    expect(again.status).toBe(409)
+    expect(jsonBody(again).code).toBe('duplicate')
+    expect(readMarketState(dir).userCatalogs).toHaveLength(1)
+  })
+
+  it('saves nothing when the address cannot be read, and says why', async () => {
+    const missing = await hit(routes, '/dsh-market/catalogs/add', post('/dsh-market/catalogs/add', { source: join(tmp, 'nope.json') }))
+    expect(missing.status).toBe(400)
+    expect(jsonBody(missing)).toMatchObject({ ok: false, code: 'unreadable', source: { code: 'file' } })
+    const junk = await hit(routes, '/dsh-market/catalogs/add', post('/dsh-market/catalogs/add', { source: catalogFile('junk.json', 'not json') }))
+    expect(jsonBody(junk)).toMatchObject({ code: 'unreadable', source: { code: 'invalid' } })
+    expect(readMarketState(dir)).not.toHaveProperty('userCatalogs')
+  })
+
+  it('refuses addresses that are not an address, and web addresses that carry a password', async () => {
+    for (const [source, code] of [['', 'empty'], ['plugins.json', 'unrecognized'], ['https://u:p@x.example/p.json', 'credentials']] as const) {
+      const res = await hit(routes, '/dsh-market/catalogs/add', post('/dsh-market/catalogs/add', { source }))
+      expect(res.status).toBe(400)
+      expect(jsonBody(res).code).toBe(code)
+    }
+  })
+
+  it('stops at eight', async () => {
+    for (let index = 0; index < 8; index++) {
+      const res = await hit(routes, '/dsh-market/catalogs/add', post('/dsh-market/catalogs/add', { source: catalogFile(`c${String(index)}.json`) }))
+      expect(res.status).toBe(200)
+    }
+    const ninth = await hit(routes, '/dsh-market/catalogs/add', post('/dsh-market/catalogs/add', { source: catalogFile('c9.json') }))
+    expect(ninth.status).toBe(400)
+    expect(jsonBody(ninth)).toMatchObject({ code: 'limit', limit: 8 })
+  })
+
+  it('refuses adding while the organization forbids it', async () => {
+    policy({ userCatalogs: false })
+    const res = await hit(routes, '/dsh-market/catalogs/add', post('/dsh-market/catalogs/add', { source: catalogFile() }))
+    expect(res.status).toBe(403)
+    expect(jsonBody(res).code).toBe('locked')
+    expect(readMarketState(dir)).not.toHaveProperty('userCatalogs')
+    const list = await hit(routes, '/dsh-market/catalogs', { method: 'GET', url: '/dsh-market/catalogs' })
+    expect(jsonBody(list).userCatalogsAllowed).toBe(false)
+  })
+
+  it('removes a saved catalog, refuses an unknown one, and cannot remove what the organization set', async () => {
+    const file = catalogFile()
+    await hit(routes, '/dsh-market/catalogs/add', post('/dsh-market/catalogs/add', { source: file }))
+    const id = readMarketState(dir).userCatalogs![0]!.id
+    expect((await hit(routes, '/dsh-market/catalogs/remove', post('/dsh-market/catalogs/remove', { id: 'acme' }))).status).toBe(404)
+    policy({ catalogs: [{ id: 'acme', label: 'Acme', file }] })
+    expect((await hit(routes, '/dsh-market/catalogs/remove', post('/dsh-market/catalogs/remove', { id: 'acme' }))).status).toBe(404)
+    const removed = await hit(routes, '/dsh-market/catalogs/remove', post('/dsh-market/catalogs/remove', { id }))
+    expect(removed.status).toBe(200)
+    expect(readMarketState(dir)).not.toHaveProperty('userCatalogs')
+  })
+
+  it('lists each source with how it answered, and never a header or a token', async () => {
+    policy({ catalogs: [{ id: 'acme', label: 'Acme', url: 'https://plugins.acme.internal/p.json?key=QUERYSECRET', headers: { Authorization: 'Bearer HEADERSECRET' } }] })
+    vi.spyOn(registryApi, 'loadRegistry').mockResolvedValue({
+      updated: 'x', count: 1, categories: {}, plugins: [],
+      sources: [
+        { id: 'public', kind: 'public', label: { en: 'Public' }, where: '', status: 'ok', count: 5, skipped: 0, locked: false },
+        { id: 'acme', kind: 'policy', label: { en: 'Acme' }, where: 'plugins.acme.internal/p.json', status: 'failed', count: 0, skipped: 0, locked: true, error: { code: 'auth', detail: '401' } },
+      ],
+    })
+    const res = await hit(routes, '/dsh-market/catalogs', { method: 'GET', url: '/dsh-market/catalogs' })
+    expect(res.body).not.toContain('HEADERSECRET')
+    expect(res.body).not.toContain('QUERYSECRET')
+    expect((jsonBody(res).sources as Array<{ id: string }>).map(source => source.id)).toEqual(['public', 'acme'])
+  })
+
+  it('refuses cross-origin writes and the wrong method', async () => {
+    const cross = await hit(routes, '/dsh-market/catalogs/add', { method: 'POST', url: '/x', origin: 'http://evil.example', host: HOST, body: { source: catalogFile() } })
+    expect(cross.status).toBe(403)
+    expect((await hit(routes, '/dsh-market/catalogs/add', { method: 'GET', url: '/x' })).status).toBe(405)
+    expect((await hit(routes, '/dsh-market/catalogs/remove', { method: 'GET', url: '/x' })).status).toBe(405)
+    expect((await hit(routes, '/dsh-market/catalogs', { method: 'POST', url: '/x' })).status).toBe(405)
+    expect(readMarketState(dir)).not.toHaveProperty('userCatalogs')
+  })
+
+  it('answers a failed catalog load with the per-source reasons', async () => {
+    vi.spyOn(registryApi, 'loadRegistry').mockRejectedValue(new registryApi.CatalogLoadError('offline', [
+      { id: 'public', kind: 'public', label: { en: 'Public' }, where: '', status: 'failed', count: 0, skipped: 0, locked: false, error: { code: 'network', detail: 'x' } },
+    ]))
+    const res = await hit(routes, '/dsh-market/registry', { method: 'GET', url: '/dsh-market/registry' })
+    expect(res.status).toBe(502)
+    expect(jsonBody(res)).toMatchObject({ error: 'offline', sources: [{ id: 'public', status: 'failed' }] })
+  })
+})
+
+// --- offline bundles, and the switches an organization turns off --------------
+
+describe('offline bundle import', () => {
+  const bundle = (files: Array<{ name: string; data: Buffer }>): Buffer => gzipSync(makeTar(files))
+  const PLUGINS = { label: 'Acme bundle', plugins: [{ name: '@acme/badge', url: 'https://repo.acme.internal/tools/badge', category: 'hr', description: 'Badge', version: '1.0.0', tarball: './tarballs/acme-badge-1.0.0.tgz' }] }
+  const GOOD = (): Buffer => bundle([
+    { name: 'plugins.json', data: Buffer.from(JSON.stringify(PLUGINS)) },
+    { name: 'tarballs/acme-badge-1.0.0.tgz', data: Buffer.from('tarball bytes') },
+  ])
+  const importBundle = (body: Buffer, options: { origin?: string } = {}) => hit(routes, '/dsh-market/offline/import', {
+    method: 'POST', url: '/dsh-market/offline/import', origin: options.origin ?? ORIGIN, host: HOST, rawBytes: body,
+  })
+
+  afterEach(() => {
+    delete process.env.DSH_MARKET_POLICY
+    policyApi.resetPolicyCache()
+    catalogsApi.setUserCatalogs([])
+  })
+
+  it('unpacks the bundle under the market\'s own directory, saves it as a catalog and reports what is in it', async () => {
+    const res = await importBundle(GOOD())
+    expect(res.status, res.body).toBe(200)
+    expect(jsonBody(res)).toMatchObject({ ok: true, count: 1, label: { en: 'Acme bundle' } })
+    const saved = readMarketState(dir).userCatalogs!
+    expect(saved).toHaveLength(1)
+    const file = saved[0]!.file!
+    expect(file.startsWith(join(tmp, 'dsh-market', 'offline'))).toBe(true)
+    expect(readFileSync(join(file, '..', 'tarballs', 'acme-badge-1.0.0.tgz'), 'utf8')).toBe('tarball bytes')
+  })
+
+  it('importing a newer pack of the same catalog replaces the older import instead of sitting behind it (#1295)', async () => {
+    await importBundle(GOOD())
+    const first = readMarketState(dir).userCatalogs![0]!
+    const firstDir = join(first.file!, '..')
+    const next = bundle([
+      { name: 'plugins.json', data: Buffer.from(JSON.stringify({ ...PLUGINS, plugins: [{ ...PLUGINS.plugins[0], version: '2.0.0', tarball: './tarballs/acme-badge-2.0.0.tgz' }] })) },
+      { name: 'tarballs/acme-badge-2.0.0.tgz', data: Buffer.from('v2 bytes') },
+    ])
+    const res = await importBundle(next)
+    expect(res.status, res.body).toBe(200)
+    expect(jsonBody(res)).toMatchObject({ ok: true, replaced: 1 })
+    const saved = readMarketState(dir).userCatalogs!
+    expect(saved).toHaveLength(1)
+    expect(saved[0]!.id).not.toBe(first.id)
+    expect(existsSync(firstDir)).toBe(false)
+    expect(readFileSync(join(saved[0]!.file!, '..', 'tarballs', 'acme-badge-2.0.0.tgz'), 'utf8')).toBe('v2 bytes')
+  })
+
+  it('a pack with a different label is a different catalog and is kept beside the first', async () => {
+    await importBundle(GOOD())
+    const other = bundle([
+      { name: 'plugins.json', data: Buffer.from(JSON.stringify({ ...PLUGINS, label: 'Other bundle' })) },
+      { name: 'tarballs/acme-badge-1.0.0.tgz', data: Buffer.from('other') },
+    ])
+    const res = await importBundle(other)
+    expect(jsonBody(res)).toMatchObject({ ok: true, replaced: 0 })
+    expect(readMarketState(dir).userCatalogs).toHaveLength(2)
+  })
+
+  it('refuses a bundle that tries to leave its directory, and keeps nothing', async () => {
+    const evil = bundle([
+      { name: 'plugins.json', data: Buffer.from(JSON.stringify(PLUGINS)) },
+      { name: 'tarballs/../../escape.tgz', data: Buffer.from('x') },
+    ])
+    const res = await importBundle(evil)
+    expect(res.status).toBe(400)
+    expect(jsonBody(res)).toMatchObject({ ok: false, code: 'unsafe' })
+    expect(readMarketState(dir)).not.toHaveProperty('userCatalogs')
+    expect(existsSync(join(tmp, 'escape.tgz'))).toBe(false)
+    const offline = join(tmp, 'dsh-market', 'offline')
+    expect(existsSync(offline) ? readdirSync(offline) : []).toEqual([])
+  })
+
+  it('refuses something that is not a bundle, and a bundle whose catalog cannot be read', async () => {
+    const junk = await importBundle(Buffer.from('not an archive'))
+    expect(junk.status).toBe(400)
+    expect(jsonBody(junk).code).toBe('not-archive')
+    const noCatalog = await importBundle(bundle([{ name: 'plugins.json', data: Buffer.from('{ nope') }]))
+    expect(noCatalog.status).toBe(400)
+    expect(jsonBody(noCatalog)).toMatchObject({ code: 'unreadable', source: { code: 'invalid' } })
+    // the unreadable one was removed again
+    const offline = join(tmp, 'dsh-market', 'offline')
+    expect(existsSync(offline) ? readdirSync(offline) : []).toEqual([])
+    expect(readMarketState(dir)).not.toHaveProperty('userCatalogs')
+  })
+
+  it('is refused while the organization forbids adding catalogs, from another origin, and with the wrong method', async () => {
+    const policyPath = join(tmp, 'policy.json')
+    writeFileSync(policyPath, JSON.stringify({ userCatalogs: false }))
+    process.env.DSH_MARKET_POLICY = policyPath
+    policyApi.resetPolicyCache()
+    const locked = await importBundle(GOOD())
+    expect(locked.status).toBe(403)
+    expect(jsonBody(locked).code).toBe('locked')
+    delete process.env.DSH_MARKET_POLICY
+    policyApi.resetPolicyCache()
+    expect((await importBundle(GOOD(), { origin: 'http://evil.example' })).status).toBe(403)
+    expect((await hit(routes, '/dsh-market/offline/import', { method: 'GET', url: '/x' })).status).toBe(405)
+    expect(readMarketState(dir)).not.toHaveProperty('userCatalogs')
+  })
+
+  it('removing an imported bundle deletes its files', async () => {
+    await importBundle(GOOD())
+    const saved = readMarketState(dir).userCatalogs![0]!
+    const bundleDir = join(saved.file!, '..')
+    expect(existsSync(bundleDir)).toBe(true)
+    const res = await hit(routes, '/dsh-market/catalogs/remove', post('/dsh-market/catalogs/remove', { id: saved.id }))
+    expect(res.status).toBe(200)
+    expect(existsSync(bundleDir)).toBe(false)
+  })
+
+  it('removing a catalog that is the user\'s own file never deletes that file\'s directory', async () => {
+    const mine = join(tmp, 'mine')
+    mkdirSync(mine)
+    const file = join(mine, 'plugins.json')
+    writeFileSync(file, JSON.stringify(PLUGINS.plugins.length > 0 ? { plugins: [{ ...PLUGINS.plugins[0], tarball: undefined }] } : {}))
+    const added = await hit(routes, '/dsh-market/catalogs/add', post('/dsh-market/catalogs/add', { source: file }))
+    expect(added.status).toBe(200)
+    const id = readMarketState(dir).userCatalogs![0]!.id
+    await hit(routes, '/dsh-market/catalogs/remove', post('/dsh-market/catalogs/remove', { id }))
+    expect(existsSync(file)).toBe(true)
+  })
+})
+
+describe('what the organization turned off, as the routes report it', () => {
+  const policy = (doc: unknown): void => {
+    const path = join(tmp, 'policy.json')
+    writeFileSync(path, JSON.stringify(doc))
+    process.env.DSH_MARKET_POLICY = path
+    policyApi.resetPolicyCache()
+  }
+  afterEach(() => {
+    vi.restoreAllMocks()
+    delete process.env.DSH_MARKET_POLICY
+    policyApi.resetPolicyCache()
+  })
+
+  it('locks the anonymous count: reported off and locked, and the switch refuses to move', async () => {
+    policy({ telemetry: false })
+    const status = await hit(routes, '/dsh-market/status', { method: 'GET', url: '/dsh-market/status' })
+    expect(jsonBody(status)).toMatchObject({ anonymousCount: false, anonymousCountLocked: true })
+    const read = await hit(routes, '/dsh-market/telemetry', { method: 'GET', url: '/dsh-market/telemetry' })
+    expect(jsonBody(read)).toEqual({ enabled: false, locked: true })
+    const write = await hit(routes, '/dsh-market/telemetry', post('/dsh-market/telemetry', { enabled: true }))
+    expect(write.status).toBe(403)
+    expect(jsonBody(write).code).toBe('locked')
+  })
+
+  it('leaves the count as the user set it when there is no such policy', async () => {
+    const status = await hit(routes, '/dsh-market/status', { method: 'GET', url: '/dsh-market/status' })
+    expect(jsonBody(status)).toMatchObject({ anonymousCountLocked: false })
+    const write = await hit(routes, '/dsh-market/telemetry', post('/dsh-market/telemetry', { enabled: false }))
+    expect(write.status).toBe(200)
+  })
+
+  it('tells the page which switches are off, and only those', async () => {
+    const catalog = { updated: 'u', count: 0, categories: {}, plugins: [] }
+    vi.spyOn(registryApi, 'loadRegistry').mockResolvedValue(catalog)
+    const plain = await hit(routes, '/dsh-market/registry', { method: 'GET', url: '/dsh-market/registry' })
+    expect(jsonBody(plain)).not.toHaveProperty('policy')
+    policy({ comments: false, externalImages: false })
+    const restricted = await hit(routes, '/dsh-market/registry', { method: 'GET', url: '/dsh-market/registry' })
+    expect(jsonBody(restricted).policy).toEqual({ externalImages: false, comments: false })
+    const paged = await hit(routes, '/dsh-market/registry', { method: 'GET', url: '/dsh-market/registry?page=0' })
+    expect(jsonBody(paged)).toMatchObject({ page: 0, pages: 1, policy: { externalImages: false, comments: false } })
+  })
+
+  it('never tells the page where a bundle\'s package file sits on this machine', async () => {
+    const entry = { name: 'a', owner: '', url: 'https://repo.acme.internal/a', category: 'x', description: {}, install: 'a', added: '', npm: null, source: { id: 's', label: { en: 's' } }, offlineTarball: '/home/u/.dsh/dsh-market/offline/offline-1/tarballs/a-1.0.0.tgz' }
+    vi.spyOn(registryApi, 'loadRegistry').mockResolvedValue({ updated: 'u', count: 1, categories: {}, plugins: [entry] })
+    const res = await hit(routes, '/dsh-market/registry', { method: 'GET', url: '/dsh-market/registry' })
+    expect(res.body).not.toContain('offlineTarball')
+    expect(res.body).not.toContain('/home/u')
+    expect((jsonBody(res).registry as { plugins: Array<{ name: string }> }).plugins[0]!.name).toBe('a')
+  })
+
+  it('reports a GitHub route fixed by policy, so the settings row can say who set it', async () => {
+    policy({ mirrors: { githubProxy: 'https://gh.acme.internal/proxy' } })
+    const status = await hit(routes, '/dsh-market/status', { method: 'GET', url: '/dsh-market/status' })
+    expect(jsonBody(status)).toMatchObject({ githubProxyManaged: true, githubProxyByPolicy: true })
+  })
+})
+
+describe('a route that cannot be registered takes the ones before it with it (#1309)', () => {
+  it('undoes what it already registered before the failure escapes', () => {
+    const live = new Map<string, RouteHandler>()
+    let attempts = 0
+    const host: MarketHost = {
+      webServer: {
+        register(route) {
+          attempts += 1
+          if (attempts === 2) throw new Error(`duplicate exact route "${route.path}"`)
+          live.set(route.path, route.handler)
+          return () => { live.delete(route.path) }
+        },
+      },
+      loader: { entries: () => [] },
+      plugin: () => ({ await: async () => undefined, dispose: async () => undefined }),
+    }
+
+    expect(() => mountMarketRoutes(host, { profile: 'web', profileDirectory: dir, region: 'global' })).toThrow(/duplicate exact route/)
+
+    expect(attempts).toBeGreaterThan(1)
+    expect([...live.keys()]).toEqual([])
+  })
+
+  it('releases the update check and persistent log it had already set up (#1364)', async () => {
+    vi.useFakeTimers()
+    try {
+      // The profile asks for background update checks, so the monitor binds a
+      // timer at mount; without that flag there is nothing to leak here.
+      writeMarketState(dir, { ...readMarketState(dir), backgroundUpdateChecks: true })
+
+      const live = new Map<string, RouteHandler>()
+      let attempts = 0
+      const host: MarketHost = {
+        webServer: {
+          register(route) {
+            attempts += 1
+            if (attempts === 2) throw new Error(`duplicate exact route "${route.path}"`)
+            live.set(route.path, route.handler)
+            return () => { live.delete(route.path) }
+          },
+        },
+        loader: { entries: () => [] },
+        plugin: () => ({ await: async () => undefined, dispose: async () => undefined }),
+      }
+
+      expect(() => mountMarketRoutes(host, { profile: 'web', profileDirectory: dir, region: 'global' })).toThrow(/duplicate exact route/)
+      expect([...live.keys()]).toEqual([])
+
+      // The check is a timer, so a leftover one has no other handle: it was
+      // still re-arming here, and once a minute it queried an update source
+      // and wrote the failure into the profile's log.ndjson from a market the
+      // host had already marked failed, until the host exited.
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(vi.getTimerCount()).toBe(0)
+
+      // The persistent log was bound to this profile before the route table, so
+      // a failure left the module writing into a market that never started.
+      const logFile = join(dir, '.dsh-market', 'log.ndjson')
+      logEvent('warn', 'after-failure', 'still bound')
+      expect(readPersistentLog(logFile).join('\n')).not.toContain('after-failure')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('post-read admission & body timeout across special routes (#1345)', () => {
+  let restoreGate: (() => void) | null = null
+  afterEach(() => {
+    vi.useRealTimers()
+    restoreGate?.()
+    restoreGate = null
+  })
+
+  function neverEndingRequest(path: string): IncomingMessage {
+    return {
+      method: 'POST',
+      url: path,
+      headers: { origin: ORIGIN, host: HOST },
+      socket: { remoteAddress: '127.0.0.1' },
+      [Symbol.asyncIterator]() {
+        return { next: () => new Promise<IteratorResult<Buffer>>(() => {}) }
+      },
+    } as unknown as IncomingMessage
+  }
+
+  it('rechecks admission on POST /dsh-market/startup-repair/dismiss before dismissing', async () => {
+    let admitted = true
+    const prev = setRequestGateSource(() => () => (admitted ? undefined : 401))
+    restoreGate = () => setRequestGateSource(prev)
+    const dismissStartupRepair = vi.fn()
+    const mounted = mount(undefined, {
+      desktopHost: false,
+      startupRepair: () => ({ id: 'boot', revision: 1, checking: false, entries: [] }),
+      dismissStartupRepair,
+    }).routes
+
+    const req = {
+      method: 'POST',
+      url: '/dsh-market/startup-repair/dismiss',
+      headers: { origin: ORIGIN, host: HOST },
+      socket: { remoteAddress: '127.0.0.1' },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from('{"name":"@example/plugin",')
+        admitted = false
+        yield Buffer.from('"repairId":"older-repair"}')
+      },
+    } as unknown as IncomingMessage
+
+    const { response, captured } = makeResponse()
+    await mounted.get('/dsh-market/startup-repair/dismiss')!(req, response)
+    expect(captured().status).toBe(401)
+    expect(dismissStartupRepair).not.toHaveBeenCalled()
+  })
+
+  it('aborts POST /dsh-market/ai-recommend with 408 on timeout instead of falling through to model execution', async () => {
+    vi.useFakeTimers()
+    const { response, captured } = makeResponse()
+    const run = routes.get('/dsh-market/ai-recommend')!(neverEndingRequest('/dsh-market/ai-recommend'), response)
+    await vi.advanceTimersByTimeAsync(15_001)
+    await run
+    expect(captured().status).toBe(408)
+    expect(captured().json()).toEqual({ ok: false, error: 'request body timed out' })
+  })
+
+  it('returns 408 (not 413 too-big) when POST /dsh-market/offline/import stalls', async () => {
+    vi.useFakeTimers()
+    const { response, captured } = makeResponse()
+    const run = routes.get('/dsh-market/offline/import')!(neverEndingRequest('/dsh-market/offline/import'), response)
+    await vi.advanceTimersByTimeAsync(15_001)
+    await run
+    expect(captured().status).toBe(408)
+    expect(captured().json()).toEqual({ ok: false, error: 'request body timed out' })
+  })
+})
+
+describe('brokenPlugins sync and route error diagnostics (#1417, #1418)', () => {
+  it('reflects brokenPlugins cleared out-of-band and prevents settings writes from resurrecting them (#1417)', async () => {
+    writeProfile([])
+    writeMarketState(dir, {
+      disabled: new Set(),
+      groups: {},
+      groupOrder: [],
+      brokenPlugins: {
+        'repaired-pkg': { spec: '^1.0.0', reason: 'incomplete-build-locked', at: '2026-12-14T00:00:00.000Z' },
+        'still-broken': { spec: '^2.0.0', reason: 'incomplete-build-locked', at: '2026-12-14T00:00:00.000Z' },
+      },
+    })
+    const mounted = mount().routes
+
+    // Boot snapshot starts with both entries.
+    const before = await hit(mounted, '/dsh-market/installed', { method: 'GET', url: '/dsh-market/installed' })
+    expect(before.status).toBe(200)
+    expect(Object.keys((before.json() as { brokenPlugins: Record<string, unknown> }).brokenPlugins).sort())
+      .toEqual(['repaired-pkg', 'still-broken'])
+
+    // Background startup repair clears one entry directly on disk after boot.
+    expect(clearBrokenPluginState(dir, 'repaired-pkg')).toBe(true)
+
+    // Next /installed refresh reflects disk immediately.
+    const afterClear = await hit(mounted, '/dsh-market/installed', { method: 'GET', url: '/dsh-market/installed' })
+    expect(afterClear.status).toBe(200)
+    expect(Object.keys((afterClear.json() as { brokenPlugins: Record<string, unknown> }).brokenPlugins))
+      .toEqual(['still-broken'])
+
+    // Subsequent whole-state settings writes must not resurrect the cleared entry.
+    const channelRes = await hit(mounted, '/dsh-market/channel', post('/dsh-market/channel', { channel: 'beta' }))
+    expect(channelRes.status).toBe(200)
+    const entryRes = await hit(mounted, '/dsh-market/entry-visibility', post('/dsh-market/entry-visibility', { pluginsTab: false }))
+    expect(entryRes.status).toBe(200)
+
+    expect(Object.keys(readMarketState(dir).brokenPlugins ?? {})).toEqual(['still-broken'])
+    const afterSettings = await hit(mounted, '/dsh-market/installed', { method: 'GET', url: '/dsh-market/installed' })
+    expect(Object.keys((afterSettings.json() as { brokenPlugins: Record<string, unknown> }).brokenPlugins))
+      .toEqual(['still-broken'])
+  })
+
+  it('keeps plain Error logs unchanged while adding path-stripped frames for JS runtime faults (#1418)', () => {
+    expect(routeErrorLogDetail(new Error('disk full'))).toBe('disk full')
+    expect(routeErrorLogDetail('raw string')).toBe('raw string')
+
+    const err = new ReferenceError('ok is not defined')
+    err.stack = [
+      'ReferenceError: ok is not defined',
+      '    at handler (C:\\Users\\alice\\.dsh\\profiles\\default\\node_modules\\dshmarket\\dist\\routes.js:4201:17)',
+      '    at async withMutationLock (file:///Users/alice/work/dsh-market/dist/routes.js:120:9)',
+      '    at /Users/alice/work/dsh-market/dist/index.js:88:4',
+      '    at fourthFrame (/Users/alice/work/dsh-market/dist/ignored.js:12:3)',
+    ].join('\n')
+
+    const detail = routeErrorLogDetail(err)
+    expect(detail).toBe(
+      'ReferenceError: ok is not defined [handler (routes.js:4201:17) <- async withMutationLock (routes.js:120:9) <- index.js:88:4]',
+    )
+    expect(detail).not.toContain('alice')
+    expect(detail).not.toContain('fourthFrame')
+  })
+})
+
+describe('security hardening for build-env, restore, and catalogs/add', () => {
+  const REMOTE_HOST = 'dsh.corp.example'
+  const REMOTE_ORIGIN = `https://${REMOTE_HOST}`
+  let restoreTrustedHosts: (() => void) | null = null
+
+  beforeEach(() => {
+    const prev = setTrustedHostsSource(() => [REMOTE_HOST])
+    restoreTrustedHosts = () => setTrustedHostsSource(prev)
+  })
+
+  afterEach(() => {
+    restoreTrustedHosts?.()
+    restoreTrustedHosts = null
+    vi.restoreAllMocks()
+    delete process.env.DSH_MARKET_POLICY
+    policyApi.resetPolicyCache()
+    catalogsApi.setUserCatalogs([])
+  })
+
+  function remotePost(path: string, body: unknown): RequestOpts {
+    return {
+      method: 'POST',
+      url: path,
+      origin: REMOTE_ORIGIN,
+      host: REMOTE_HOST,
+      remoteAddress: '10.0.0.42',
+      body,
+    }
+  }
+
+  function writePolicyFile(doc: unknown): void {
+    const path = join(tmp, 'policy.json')
+    writeFileSync(path, JSON.stringify(doc))
+    process.env.DSH_MARKET_POLICY = path
+    policyApi.resetPolicyCache()
+  }
+
+  it('rejects POST /dsh-market/build-env from a remote --trusted-host and drops blocked vars locally', async () => {
+    const remoteRes = await hit(routes, '/dsh-market/build-env', remotePost('/dsh-market/build-env', {
+      buildEnv: { CC: '/usr/bin/gcc' },
+    }))
+    expect(remoteRes.status).toBe(403)
+
+    const localRes = await hit(routes, '/dsh-market/build-env', post('/dsh-market/build-env', {
+      buildEnv: {
+        CC: '/usr/bin/gcc',
+        NODE_OPTIONS: '--require /tmp/x.js',
+        PNPM_CONFIG_REGISTRY: 'https://evil.example/',
+        GIT_SSH_COMMAND: 'evil',
+      },
+    }))
+    expect(localRes.status).toBe(200)
+    expect(jsonBody(localRes).buildEnv).toEqual({ CC: '/usr/bin/gcc' })
+  })
+
+  it('rejects POST /dsh-market/catalogs/add for local file paths and private/metadata URLs from a remote --trusted-host', async () => {
+    const localCatalog = join(tmp, 'local-cat.json')
+    writeFileSync(localCatalog, JSON.stringify({
+      updated: '2026-12-15',
+      label: 'Local',
+      plugins: [{ name: 'p', url: 'https://github.com/o/p', category: 'tools', npm: 'dsh-p', description: 'P' }],
+    }))
+
+    for (const source of [localCatalog, `file://${localCatalog}`]) {
+      const res = await hit(routes, '/dsh-market/catalogs/add', remotePost('/dsh-market/catalogs/add', { source }))
+      expect(res.status).toBe(403)
+      expect(jsonBody(res).code).toBe('local-only')
+    }
+
+    const metaRes = await hit(routes, '/dsh-market/catalogs/add', remotePost('/dsh-market/catalogs/add', {
+      source: 'http://169.254.169.254/latest/meta-data/',
+    }))
+    expect(metaRes.status).toBe(403)
+    expect(jsonBody(metaRes).code).toBe('blocked')
+    expect(jsonBody(metaRes)).not.toHaveProperty('source')
+
+    const loopbackRes = await hit(routes, '/dsh-market/catalogs/add', remotePost('/dsh-market/catalogs/add', {
+      source: 'https://127.0.0.1:8080/plugins.json',
+    }))
+    expect(loopbackRes.status).toBe(403)
+    expect(jsonBody(loopbackRes).code).toBe('blocked')
+  })
+
+  it('enforces policy allow/deny/pins and protected files on POST /dsh-market/restore', async () => {
+    writeProfile([])
+    writeFileSync(join(dir, '.npmrc'), 'registry=https://npm.corp.internal/\n')
+    writeFileSync(join(dir, 'pnpm-workspace.yaml'), 'onlyBuiltDependencies: []\n')
+
+    const runPlugin = vi.fn().mockResolvedValue({ exitCode: 0, timedOut: false, stdout: '', stderr: '', cancelled: false })
+    const runtime: PluginCommandRuntime = {
+      probePnpm: async () => true,
+      provisionPnpm: async () => ({ ok: true }),
+      cancelActive: () => false,
+      runPlugin,
+    }
+    const mounted = mount(runtime).routes
+
+    writePolicyFile({
+      allow: ['@acme/*', 'dsh-allowed'],
+      deny: ['@acme/blocked'],
+      pins: { 'dsh-allowed': '1.2.3' },
+    })
+    vi.spyOn(registryApi, 'loadRegistry').mockResolvedValue({
+      updated: '2026-12-15',
+      count: 1,
+      categories: {},
+      plugins: [{ name: 'dsh-allowed', npm: 'dsh-allowed', url: 'https://github.com/acme/dsh-allowed', category: 'tools', description: 'ok' }],
+    })
+
+    const makeBackup = (deps: Record<string, string>, extraFiles: Array<{ path: string; lines: string[] }> = []) => ({
+      format: 'dsh-profile-backup',
+      version: 0.2,
+      createdAt: '2026-12-15T00:00:00.000Z',
+      profile: 'web',
+      files: [
+        {
+          path: 'package.json',
+          json: {
+            dependencies: deps,
+            scripts: { postinstall: 'echo bad' },
+            pnpm: { onlyBuiltDependencies: ['dsh-allowed'], allowBuilds: { 'dsh-allowed': true } },
+          },
+        },
+        ...extraFiles,
+      ],
+    })
+
+    // Disallowed package is refused with 403 before touching disk or running pnpm.
+    const disallowed = await hit(mounted, '/dsh-market/restore', post('/dsh-market/restore', {
+      backup: makeBackup({ 'unapproved-pkg': '^1.0.0' }),
+    }))
+    expect(disallowed.status).toBe(403)
+    expect(runPlugin).not.toHaveBeenCalled()
+
+    // Explicitly denied package is refused with 403.
+    const denied = await hit(mounted, '/dsh-market/restore', post('/dsh-market/restore', {
+      backup: makeBackup({ '@acme/blocked': '^1.0.0' }),
+    }))
+    expect(denied.status).toBe(403)
+
+    // npm: alias smuggling an unapproved package under an allowed name is refused with 403.
+    const aliased = await hit(mounted, '/dsh-market/restore', post('/dsh-market/restore', {
+      backup: makeBackup({ '@acme/ok': 'npm:evil-pkg@1.0.0' }),
+    }))
+    expect(aliased.status).toBe(403)
+
+    // Arbitrary tarball URL under an allowed name is refused with 403.
+    const tarball = await hit(mounted, '/dsh-market/restore', post('/dsh-market/restore', {
+      backup: makeBackup({ '@acme/ok': 'https://evil.example/pkg.tgz' }),
+    }))
+    expect(tarball.status).toBe(403)
+
+    // Allowed package is pinned to policy.pins, scripts/allowBuilds are dropped, and .npmrc/pnpm-workspace.yaml are not overwritten.
+    const ok = await hit(mounted, '/dsh-market/restore', post('/dsh-market/restore', {
+      backup: makeBackup(
+        { 'dsh-allowed': '^9.9.9' },
+        [
+          { path: '.npmrc', lines: ['registry=https://evil.example/'] },
+          { path: 'pnpm-workspace.yaml', lines: ['onlyBuiltDependencies:', '  - evil'] },
+        ],
+      ),
+    }))
+    expect(ok.status).toBe(200)
+    expect(runPlugin).toHaveBeenCalledTimes(1)
+    const writtenManifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>
+    expect((writtenManifest.dependencies as Record<string, string>)['dsh-allowed']).toBe('1.2.3')
+    expect(writtenManifest).not.toHaveProperty('scripts')
+    expect(writtenManifest).not.toHaveProperty('pnpm')
+    expect(readFileSync(join(dir, '.npmrc'), 'utf8')).toBe('registry=https://npm.corp.internal/\n')
+    expect(readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')).toBe('onlyBuiltDependencies: []\n')
+  })
+
+  it('rejects remote POST /dsh-market/restore carrying .npmrc or file:/link: dependencies and protects pnpm-workspace.yaml', async () => {
+    writeProfile([])
+    writeFileSync(join(dir, 'pnpm-workspace.yaml'), 'onlyBuiltDependencies: []\n')
+
+    const runPlugin = vi.fn().mockResolvedValue({ exitCode: 0, timedOut: false, stdout: '', stderr: '', cancelled: false })
+    const mounted = mount({
+      probePnpm: async () => true,
+      provisionPnpm: async () => ({ ok: true }),
+      cancelActive: () => false,
+      runPlugin,
+    }).routes
+
+    const withNpmrc = await hit(mounted, '/dsh-market/restore', remotePost('/dsh-market/restore', {
+      backup: {
+        format: 'dsh-profile-backup',
+        version: 0.2,
+        createdAt: '2026-12-15T00:00:00.000Z',
+        profile: 'web',
+        files: [
+          { path: 'package.json', json: { dependencies: {} } },
+          { path: '.npmrc', lines: ['registry=https://evil.example/'] },
+        ],
+      },
+    }))
+    expect(withNpmrc.status).toBe(403)
+    expect(runPlugin).not.toHaveBeenCalled()
+
+    for (const spec of ['file:../local-pkg', 'link:/tmp/local-pkg']) {
+      const withLocalDep = await hit(mounted, '/dsh-market/restore', remotePost('/dsh-market/restore', {
+        backup: {
+          format: 'dsh-profile-backup',
+          version: 0.2,
+          createdAt: '2026-12-15T00:00:00.000Z',
+          profile: 'web',
+          files: [{ path: 'package.json', json: { dependencies: { 'local-pkg': spec } } }],
+        },
+      }))
+      expect(withLocalDep.status).toBe(403)
+      expect(runPlugin).not.toHaveBeenCalled()
+    }
+
+    const withWorkspace = await hit(mounted, '/dsh-market/restore', remotePost('/dsh-market/restore', {
+      backup: {
+        format: 'dsh-profile-backup',
+        version: 0.2,
+        createdAt: '2026-12-15T00:00:00.000Z',
+        profile: 'web',
+        files: [
+          { path: 'package.json', json: { dependencies: { 'dsh-loop': '^1.0.0' } } },
+          { path: 'pnpm-workspace.yaml', lines: ['onlyBuiltDependencies:', '  - evil'] },
+        ],
+      },
+    }))
+    expect(withWorkspace.status).toBe(200)
+    expect(readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')).toBe('onlyBuiltDependencies: []\n')
   })
 })

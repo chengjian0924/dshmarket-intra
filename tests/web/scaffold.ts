@@ -9,9 +9,10 @@
  * or a bare `dsh` on PATH. Without either, specs skip.
  */
 
-import { execSync, spawn, spawnSync } from 'node:child_process'
+import { exec, execSync, spawn, spawnSync } from 'node:child_process'
+import { promisify } from 'node:util'
 import type { ChildProcess } from 'node:child_process'
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,7 +21,7 @@ import type { Page } from 'playwright'
 import { startBrowseCatalogServer } from './browse-catalog.ts'
 import type { BrowseCatalogServer } from './browse-catalog.ts'
 import { packFixture, startFixtureRegistry } from './registry.ts'
-import type { FixtureRegistry } from './registry.ts'
+import type { FixtureRegistry, ServedPackage } from './registry.ts'
 
 // fileURLToPath, not .pathname: on Windows the pathname carries a leading
 // slash (`/D:/a/repo`), and resolving that yields a directory that does not
@@ -374,20 +375,7 @@ export async function openMarketPage(
   }
 }
 
-/**
- * Get to the market screen, whichever door this host version has.
- *
- * Up to 0.2.0 it is a section of the Settings dialog. DSH 0.2.1 removed that
- * dialog: the Plugins page carries the market's settings CARD, and the market
- * page opens from the sidebar row (#846), off by default — so this turns it
- * on the way a user would.
- *
- * Also clears the gates 0.2.1 puts in front of the app on a fresh profile —
- * the testing notice, the API-key prompt and the preview notes. Each covers
- * the whole app, Escape closes none of them, and every click behind them is
- * swallowed, so a gate this loop does not recognise stays up and the market
- * never opens (#1033).
- */
+// Dismiss the onboarding dialogs that cover the shell on a fresh host (#1033).
 const START_GATE_BUTTONS = /^(Close|关闭|Continue|继续|Configure later|稍后配置)$/
 
 export async function dismissStartGate(page: Page): Promise<void> {
@@ -404,8 +392,26 @@ export async function dismissStartGate(page: Page): Promise<void> {
   }
 }
 
-export async function openMarketUi(page: Page): Promise<void> {
+const MARKET_LABEL = /^(插件市场|Plugin Market)$/
+
+export async function enableMarketSettings(scaffold: Pick<WebScaffold, 'api' | 'baseUrl'>): Promise<void> {
+  const response = await scaffold.api('/dsh-market/entry-visibility', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: scaffold.baseUrl },
+    body: JSON.stringify({ settingsSection: true }),
+  })
+  if (!response.ok || (await response.json() as { settingsSection?: boolean }).settingsSection !== true) {
+    throw new Error(`could not enable the market Settings section in the test profile (HTTP ${response.status})`)
+  }
+}
+
+/** Open the optional Settings section only when the test needs that surface. */
+export async function openMarketSettings(page: Page): Promise<void> {
   await dismissStartGate(page)
+  await openSettingsSection(page)
+}
+
+async function openSettingsSection(page: Page): Promise<void> {
   const settings = page.getByRole('button', { name: /^(设置|Settings)$/ }).first()
   // A Chinese UI renders this entry as 账号菜单, not 账户菜单: counting
   // role=button on 0.2.1-rc.2 gave 1 and 0 respectively (#1033).
@@ -433,7 +439,7 @@ export async function openMarketUi(page: Page): Promise<void> {
   const dialogVisible = await dialog.waitFor({ state: 'visible', timeout: 15_000 })
     .then(() => true).catch(() => false)
   const scope = dialogVisible ? dialog : page
-  await scope.getByRole('button', { name: /插件市场|Plugin Market/ }).first().click()
+  await scope.getByRole('button', { name: MARKET_LABEL }).click()
   // That click is the first one a leftover gate swallows: the entry never
   // opens, and the failure lands later as an empty-catalog wait that reads
   // like the market is broken. Fail at the door instead (#1033). Scoped to the
@@ -443,7 +449,7 @@ export async function openMarketUi(page: Page): Promise<void> {
   // Presence only: the error boundary renders this attribute too, so a mounted
   // root says the market opened, not that its catalog loaded.
   const mounted = await scope.locator('[data-dsh-market-root]').first()
-    .waitFor({ state: 'attached', timeout: 15_000 })
+    .waitFor({ state: 'visible', timeout: 15_000 })
     .then(() => true).catch(() => false)
   if (!mounted) {
     const gateUp = await page.getByRole('button', { name: START_GATE_BUTTONS })
@@ -452,6 +458,39 @@ export async function openMarketUi(page: Page): Promise<void> {
       ? 'market root never mounted: a start gate is still up, so the click was swallowed (#1033)'
       : 'market root never mounted: the Plugin Market entry did not open the market')
   }
+}
+
+/** Use a visible market entry without changing the user's entry preferences (#1294). */
+export async function openMarketUi(page: Page): Promise<void> {
+  await dismissStartGate(page)
+  const panels = page.getByRole('navigation', { name: /^(Global panels|全局面板)$/ })
+  const sidebarMarket = panels.getByRole('button', { name: MARKET_LABEL })
+  const plugins = panels.getByRole('button', { name: /^(Plugins|插件)$/ })
+  // Hosts that only offer Settings never register either panel row. Allow the
+  // market's saved sidebar preference to load before opening a legacy dialog.
+  const panelReady = await sidebarMarket.or(plugins).first().waitFor({ state: 'visible', timeout: 5_000 })
+    .then(() => true, () => false)
+  if (!panelReady) {
+    await openSettingsSection(page)
+    return
+  }
+  if (await sidebarMarket.isVisible()) {
+    await sidebarMarket.click()
+    await page.locator('[data-dsh-market-root]:visible').waitFor()
+    return
+  }
+  await plugins.click()
+  const panel = page.locator('[data-plugin-panel]:visible')
+  await panel.and(page.locator('[aria-busy="false"]')).waitFor()
+  const marketTab = panel.getByRole('tab', { name: MARKET_LABEL })
+  if (!await marketTab.isVisible()) {
+    // Some hosts have a native Plugins page but no market tab. When the
+    // optional sidebar shortcut is off, Settings is still a valid entry.
+    await openSettingsSection(page)
+    return
+  }
+  await marketTab.click()
+  await panel.locator('[data-dsh-market-plugins-tab="true"]').waitFor({ state: 'visible' })
 }
 
 /**
@@ -504,10 +543,72 @@ export interface ScaffoldOptions {
    * for a probe that deliberately needs today's live shapes.
    */
   localCatalog?: boolean
+  /**
+   * Install the market itself from the fixture registry instead of from the
+   * packed tarball, and publish it there at each of these versions (the
+   * first is installed and is the registry's `latest`; `publish('dshmarket',
+   * v)` moves the tag). The versions are the working tree's build with only
+   * `version` rewritten, so an update between them swaps real files without
+   * changing behavior. A tarball-installed market is a `file:` dependency,
+   * which the update route rightly refuses to update from a registry.
+   * Requires `fixtures`.
+   */
+  selfVersions?: string[]
+  /**
+   * Boot the way the official Electron app does: the market's own config names
+   * the profile `desktop`, which makes it take its official-desktop branch and
+   * drive the host's in-process plugin manager (`ctx.get('pluginManager')`)
+   * instead of spawning pnpm. The host refuses to boot a profile called
+   * `desktop` itself, so `profiles/desktop` is a symlink to the real `web`
+   * profile; the manager acts on the running profile either way.
+   */
+  officialDesktop?: boolean
+}
+
+/**
+ * The market's built working tree at another version: unpack the tarball
+ * `npm pack` produced, rewrite `version`, pack it again.
+ */
+function marketAtVersion(tarball: string, destination: string, version: string): ServedPackage {
+  const work = join(destination, `market@${version}`)
+  mkdirSync(work, { recursive: true })
+  execSync(`tar -xzf ${JSON.stringify(tarball)} -C ${JSON.stringify(work)}`, { stdio: 'pipe' })
+  const manifestPath = join(work, 'package', 'package.json')
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
+  writeFileSync(manifestPath, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`)
+  const out = join(destination, `market-pack@${version}`)
+  mkdirSync(out, { recursive: true })
+  // --ignore-scripts: the unpacked copy has no sources to rebuild from.
+  execSync(`npm pack --ignore-scripts --pack-destination ${JSON.stringify(out)}`, { cwd: join(work, 'package'), stdio: 'pipe' })
+  const file = readdirSync(out).find(entry => entry.endsWith('.tgz'))
+  if (file === undefined) throw new Error(`npm pack produced no tarball for the market at ${version}`)
+  return { name: String(manifest.name), tarball: join(out, file), manifest: { ...manifest, version } }
+}
+
+/**
+ * `run` without blocking the event loop. Required for anything that talks to
+ * the fixture registry: it is served from THIS process, so a synchronous
+ * child would starve it and pnpm would wait for an answer that cannot come.
+ */
+async function runAsync(command: string, env: NodeJS.ProcessEnv, cwd: string = REPO_ROOT): Promise<void> {
+  try {
+    await promisify(exec)(command, { env, timeout: 300_000, cwd })
+  } catch (error) {
+    const stderr = (error as { stderr?: string }).stderr?.slice(-1500) ?? ''
+    const stdout = (error as { stdout?: string }).stdout?.slice(-1500) ?? ''
+    throw new Error(`${command} failed:\n${stderr}${stdout}`, { cause: error })
+  }
 }
 
 function run(command: string, env: NodeJS.ProcessEnv, cwd: string = REPO_ROOT): void {
-  execSync(command, { env, stdio: 'pipe', timeout: 300_000, cwd })
+  try {
+    execSync(command, { env, stdio: 'pipe', timeout: 300_000, cwd })
+  } catch (error) {
+    // execSync's own message is only "Command failed"; the reason is on stderr.
+    const stderr = (error as { stderr?: Buffer }).stderr?.toString().slice(-1500) ?? ''
+    const stdout = (error as { stdout?: Buffer }).stdout?.toString().slice(-1500) ?? ''
+    throw new Error(`${command} failed:\n${stderr}${stdout}`, { cause: error })
+  }
 }
 
 /**
@@ -546,23 +647,42 @@ async function freePort(): Promise<number> {
 export async function launchMarketScaffold(options: ScaffoldOptions = {}): Promise<WebScaffold> {
   const command = dshCommand()
   if (command === null) throw new Error('no dsh available — set DSHM_E2E_DSH')
-  const home = mkdtempSync(join(tmpdir(), 'dshm-e2e-home-'))
+  // Windows TEMP can contain an 8.3 alias (RUNNER~1). pnpm expands it when
+  // finding the workspace root. Give DSH the same spelling so pnpm records
+  // this profile's dependencies under the root importer (.) for rollback.
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'dshm-e2e-home-')))
   let env: NodeJS.ProcessEnv = { ...process.env, DSH_HOME: home, CI: 'true' }
 
   // prepack builds lib/ + client and runs the preflight guard. The market's
   // own install resolves from the real npm registry — it has dependencies.
   run('npm pack --pack-destination ' + JSON.stringify(home), env)
   const tarball = join(home, readdirSync(home).find(name => name.endsWith('.tgz'))!)
-  run(`${command} plugin --profile web add ${JSON.stringify(tarball)}`, env, DSH_CWD)
+  const selfPackages = (options.selfVersions ?? []).map(version => marketAtVersion(tarball, home, version))
+  if (selfPackages.length > 0 && (options.fixtures ?? []).length === 0) throw new Error('selfVersions needs `fixtures` for its registry')
+  if (selfPackages.length === 0) run(`${command} plugin --profile web add ${JSON.stringify(tarball)}`, env, DSH_CWD)
 
   // Only now redirect pnpm at the fixture registry, so the fixtures the
   // specs install go through real resolution without touching the network.
   let registry: FixtureRegistry | null = null
   let browseCatalog: BrowseCatalogServer | null = null
   if (options.fixtures !== undefined && options.fixtures.length > 0) {
-    registry = await startFixtureRegistry(options.fixtures.map(
-      entry => typeof entry === 'string' ? packFixture(entry, home) : packFixture(entry.dir, home, entry.version, entry.manifest),
-    ))
+    registry = await startFixtureRegistry([
+      ...options.fixtures.map(
+        entry => typeof entry === 'string' ? packFixture(entry, home) : packFixture(entry.dir, home, entry.version, entry.manifest),
+      ),
+      ...selfPackages,
+    ])
+    if (selfPackages.length > 0) {
+      registry.setLatest('dshmarket', String(selfPackages[0]!.manifest.version))
+      // The market comes from the registry, so its dependency is `^x.y.z`
+      // rather than a `file:` path. The profile's .npmrc has to exist first:
+      // the machine's own npm registry setting outranks the environment
+      // variable here, and would resolve the market from the public registry.
+      mkdirSync(join(home, 'profiles', 'web'), { recursive: true })
+      writeFileSync(join(home, 'profiles', 'web', '.npmrc'), `registry=${registry.npmUrl}\nminimum-release-age=0\n`)
+      await runAsync(`${command} plugin --profile web add dshmarket@${String(selfPackages[0]!.manifest.version)}`,
+        { ...env, npm_config_registry: registry.npmUrl }, DSH_CWD)
+    }
     writeFileSync(
       join(home, 'profiles', 'web', '.npmrc'),
       // minimum-release-age=0: a fixture "published" seconds ago would
@@ -590,6 +710,20 @@ export async function launchMarketScaffold(options: ScaffoldOptions = {}): Promi
     // Playwright wait. Install/update specs pass `fixtures` instead.
     browseCatalog = await startBrowseCatalogServer()
     env = { ...env, DSHM_REGISTRY_URL: browseCatalog.catalogUrl }
+  }
+
+  if (options.officialDesktop === true) {
+    // After the market is installed: its own `dsh plugin add` writes the
+    // patch file, and this entry only adds config to the market's row.
+    // Block style, not JSON: the market appends rows to this file when a
+    // plugin is switched off, and refuses to append to a top-level flow list.
+    writeFileSync(join(home, 'profiles', 'web', 'cordis.patch.yml'), [
+      '- id: dsh-market',
+      '  config:',
+      '    profile: desktop',
+      '',
+    ].join('\n'))
+    symlinkSync(join(home, 'profiles', 'web'), join(home, 'profiles', 'desktop'), 'dir')
   }
 
   const port = await freePort()

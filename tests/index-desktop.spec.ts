@@ -63,9 +63,11 @@ class FakeContext {
     return this.services[name]
   }
 
-  inject(deps: string[], callback: (ctx: FakeContext) => void): void {
+  inject(deps: string[], callback: (ctx: FakeContext) => void): { dispose: () => void } {
     this.injectCalls.push(deps)
-    if (deps.every(name => this.services[name] !== undefined)) callback(this)
+    let dispose: (() => void) | undefined
+    if (deps.every(name => this.services[name] !== undefined)) dispose = callback(this)
+    return { dispose: () => { dispose?.() } }
   }
 
   effect(callback: () => (() => void | Promise<void>), label: string): void {
@@ -193,7 +195,41 @@ describe('profile the launcher booted (#639)', () => {
     apply(ctx as never)
 
     expect(state.packageManagers).toEqual([])
-    expect(state.officialFactoryArgs[0]?.slice(1)).toEqual(['desktop', launcher.dir, packageManager])
+    expect(state.officialFactoryArgs[0]?.slice(1, 4)).toEqual(['desktop', launcher.dir, packageManager])
+  })
+
+  it('hands the runtime a listener for the host\'s update steps, tied to the request id', () => {
+    // dsh 0.2.2+ announces `plugin-manager/update-state` per step of an
+    // in-place update; the page shows the step, so the wiring has to filter
+    // by the request id (another update's steps are not this one's) and has to
+    // unsubscribe.
+    const handlers: Array<(progress: { requestId?: string; step?: string }) => void> = []
+    let unsubscribed = 0
+    const ctx = Object.assign(new FakeContext({
+      webServer: {}, loader: {},
+      profileContext: { ...launcher },
+    }), {
+      on: (event: string, handler: (progress: { requestId?: string; step?: string }) => void) => {
+        expect(event).toBe('plugin-manager/update-state')
+        handlers.push(handler)
+        return () => { unsubscribed += 1 }
+      },
+    })
+
+    apply(ctx as never)
+
+    const hooks = state.officialFactoryArgs[0]?.[4] as {
+      watchUpdateSteps: (requestId: string, listener: (step: string) => void) => () => void
+      gitVersionAt: unknown
+    }
+    expect(typeof hooks.gitVersionAt).toBe('function')
+    const heard: string[] = []
+    const stop = hooks.watchUpdateSteps('mine', step => heard.push(step))
+    handlers[0]?.({ requestId: 'someone-else', step: 'removing' })
+    handlers[0]?.({ requestId: 'mine', step: 'installing' })
+    expect(heard).toEqual(['installing'])
+    stop()
+    expect(unsubscribed).toBe(1)
   })
 
   it('uses the official manager rather than the forbidden CLI for Electron desktop', () => {
@@ -214,7 +250,7 @@ describe('profile the launcher booted (#639)', () => {
     })
     expect(state.mounts[0].runtime).toBe(state.runtime)
     expect(state.officialFactoryArgs).toHaveLength(1)
-    expect(state.officialFactoryArgs[0]?.slice(1)).toEqual(['desktop', launcher.dir, null])
+    expect(state.officialFactoryArgs[0]?.slice(1, 4)).toEqual(['desktop', launcher.dir, null])
     expect(state.mounts[0].config).toMatchObject({ desktopHost: true, allowRestart: false })
   })
 
@@ -246,7 +282,7 @@ describe('profile the launcher booted (#639)', () => {
     apply(ctx as never, { profile: 'desktop' })
 
     expect(state.officialFactoryArgs).toHaveLength(1)
-    expect(state.officialFactoryArgs[0]?.slice(1)).toEqual(['desktop', undefined, null])
+    expect(state.officialFactoryArgs[0]?.slice(1, 4)).toEqual(['desktop', undefined, null])
     expect(state.mounts[0].config).toMatchObject({ profile: 'desktop', desktopHost: true, allowRestart: false })
     // No launcher answered, so no directory: the routes derive it, exactly as
     // they do for the flag-and-default path.
@@ -258,7 +294,7 @@ describe('profile the launcher booted (#639)', () => {
 
     apply(ctx as never, { profile: 'Desktop' })
 
-    expect(state.officialFactoryArgs[0]?.slice(1)).toEqual(['Desktop', launcher.dir, null])
+    expect(state.officialFactoryArgs[0]?.slice(1, 4)).toEqual(['Desktop', launcher.dir, null])
     expect(state.mounts[0].config).toMatchObject({ profile: 'Desktop', profileDirectory: launcher.dir })
   })
 
@@ -367,7 +403,18 @@ describe('host adaptation', () => {
     })
     apply(ctx as never, { profile: 'must-not-win', allowRestart: true })
 
-    expect(ctx.injectCalls).toEqual([['webServer', 'loader'], ['desktopPnpm'], ['settings']])
+    // `commands` is the separate, optional /find-plugin registration; the
+    // gate declares the login registry (#1299) so `connection.admit` can read
+    // it. Listing the declarations in order is what catches a wiring change
+    // that quietly stops asking for one of them.
+    expect(ctx.injectCalls).toEqual([
+      ['webServer', 'loader'],
+      ['desktopPnpm'],
+      ['settings'],
+      ['connection', 'connection.authentication'],
+      ['actionCards'],
+      ['commands'],
+    ])
     expect(state.factoryArgs).toEqual([[desktopPnpm, '/private/dsh/desktop']])
     expect(state.mounts).toHaveLength(1)
     expect(state.mounts[0]).toMatchObject({
@@ -381,16 +428,29 @@ describe('host adaptation', () => {
       runtime: state.runtime,
     })
 
-    // Two effects: the launcher's install anchor (wired before anything
-    // mounts, #473/#404/#426) and the mount itself. Select the mount by its
-    // label rather than by position — the anchor is registered first, so
-    // index 0 stops meaning "the routes" the moment it exists.
-    expect(ctx.effects).toHaveLength(2)
+    // Three effects: config policy path, launcher install anchor (wired before
+    // anything mounts, #473/#404/#426), and the mount itself. Select the mount
+    // by its label rather than by position.
+    expect(ctx.effects).toHaveLength(3)
     const routes = ctx.effects.find(entry => entry.label.includes('Desktop http routes'))
     expect(routes).toBeDefined()
     await routes!.dispose()
     expect(state.routeDisposals).toBe(1)
     expect(state.runtimeDisposals).toBe(1)
+  })
+
+  it('skips the /find-plugin registration when findPluginCommand is false', () => {
+    const ctx = new FakeContext({
+      webServer: {},
+      loader: {},
+      desktopProfiles: { current: { name: 'desktop', dir: '/private/dsh/desktop' } },
+    })
+    apply(ctx as never, { findPluginCommand: false })
+
+    // Everything else is wired exactly as before; only the optional command
+    // registry is never asked for, so the command cannot appear.
+    expect(ctx.injectCalls).toEqual([['webServer', 'loader'], ['desktopPnpm'], ['actionCards']])
+    expect(ctx.injectCalls.flat()).not.toContain('commands')
   })
 
   it('forwards a host activation capability so routes never create a second loader entry (#551)', () => {
@@ -422,7 +482,7 @@ describe('host adaptation', () => {
     })
     apply(ctx as never)
 
-    expect(ctx.injectCalls).toEqual([['webServer', 'loader'], ['desktopPnpm']])
+    expect(ctx.injectCalls).toEqual([['webServer', 'loader'], ['desktopPnpm'], ['actionCards'], ['commands']])
     expect(state.mounts).toEqual([])
     expect(state.factoryArgs).toEqual([])
   })
@@ -440,6 +500,19 @@ describe('unconfigured allowRestart stays undefined so detection can decide (#22
 
     expect(state.mounts).toHaveLength(1)
     expect(state.mounts[0].config.allowRestart).toBeUndefined()
+  })
+
+  it('reads an editable field out of the live reference a newer host resolves (#1144)', () => {
+    // A `volatile` field resolves to a live reference on newer hosts, not to
+    // the value inside it. Handing that object on would leave the settings
+    // registration validating an object where it expects a boolean, and the
+    // market would report no namespace on hosts that do have one.
+    const ctx = new FakeContext({ webServer: {}, loader: {} })
+    apply(ctx as never, { allowRestart: { get: () => false }, maxSnapshots: { get: () => 4 } } as never)
+
+    expect(state.mounts).toHaveLength(1)
+    expect(state.mounts[0].config.allowRestart).toBe(false)
+    expect(state.mounts[0].config.maxSnapshots).toBe(4)
   })
 
   it('still forwards an explicit setting verbatim, either way', () => {

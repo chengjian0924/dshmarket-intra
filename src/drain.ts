@@ -230,8 +230,8 @@ export interface DrainCoordinatorOptions {
   now?: () => number
   maxRetained?: number
   log?: (level: 'info' | 'warn' | 'error', event: string, detail: string) => void
-  /** Stop the package command when a hold is lost mid-mutation. */
-  abortMutation?: () => boolean
+  /** Stop the package command when cancelled, when a hold is lost, or on dispose. */
+  abortMutation?: (reason?: 'cancel' | 'barrier' | 'dispose') => boolean
 }
 
 const MAX_RETAINED = 50
@@ -245,6 +245,17 @@ function record(value: unknown): Record<string, unknown> | null {
 
 function text(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+}
+
+/** True when the executor reported a completed change. */
+function landed(result: DrainExecutionResult): boolean {
+  const payload = record(result.payload)
+  return result.status >= 200 && result.status < 300 && payload?.ok !== false && payload?.cancelled !== true
+}
+
+/** Mark a finished result as having outlived its market instance. */
+function markReloaded(result: DrainExecutionResult): DrainExecutionResult {
+  return { ...result, payload: { ...(record(result.payload) ?? {}), marketReloaded: true } }
 }
 
 /** User-facing failure text, stripped of control characters and home paths. */
@@ -285,7 +296,7 @@ export class DrainCoordinator {
   private readonly now: () => number
   private readonly maxRetained: number
   private readonly log: NonNullable<DrainCoordinatorOptions['log']>
-  private readonly abortMutation: (() => boolean) | undefined
+  private readonly abortMutation: ((reason?: 'cancel' | 'barrier' | 'dispose') => boolean) | undefined
   private readonly operations = new Map<string, Operation>()
   private readonly holds = new Map<string, Hold>()
   /** New Agents still inside their factory's maintenance, claimed when it ends. */
@@ -508,7 +519,7 @@ export class DrainCoordinator {
     operation.cancelRequested = true
     this.notifyActivity()
     if (operation.state === 'running' || operation.state === 'verifying') {
-      this.abortMutation?.()
+      this.abortMutation?.('cancel')
       this.notify(operation)
       return true
     }
@@ -563,7 +574,7 @@ export class DrainCoordinator {
       // holds and the Agent subscription in place until the drain loop's
       // finally runs: releasing or detaching now would leave a live command
       // changing files with nobody watching the Agents.
-      this.abortMutation?.()
+      this.abortMutation?.('dispose')
       return
     }
     if (active !== null && !active.settled) {
@@ -605,7 +616,12 @@ export class DrainCoordinator {
       this.releaseAll()
       if (this.disposeRequested) this.detach()
     }
-    if (this.disposeRequested) {
+    if (this.disposeRequested && !operation.cancelRequested && !this.barrierBroken && landed(result)) {
+      // The executor returned success: the package is on disk. The market being
+      // unloaded afterwards does not make that a cancellation (#1151).
+      result = markReloaded(result)
+      this.finishFromResult(operation, result)
+    } else if (this.disposeRequested) {
       result = {
         status: 503,
         payload: {
@@ -627,12 +643,12 @@ export class DrainCoordinator {
         payload: {
           ok: false,
           failureCode: 'AGENT_BARRIER_LOST',
-          error: 'an Agent could not be held at the maintenance boundary; verify the installed files before retrying',
+          error: '有会话在操作进行中恢复了活动，文件可能已经改动。先在「已安装」里看看结果，等会话空闲后再试。 / A session became active while the operation ran, so files may have changed. Check Installed for the result, then retry once sessions are idle.',
         },
       }
       this.finish(operation, 'failed', {
         code: 'AGENT_BARRIER_LOST',
-        message: 'an Agent could not be held at the maintenance boundary; verify the installed files before retrying',
+        message: '有会话在操作进行中恢复了活动，文件可能已经改动。先在「已安装」里看看结果，等会话空闲后再试。 / A session became active while the operation ran, so files may have changed. Check Installed for the result, then retry once sessions are idle.',
       }, null)
     } else {
       this.finishFromResult(operation, result)
@@ -651,7 +667,7 @@ export class DrainCoordinator {
         if (this.barrierBroken) {
           this.finish(operation, 'failed', {
             code: 'AGENT_BARRIER_LOST',
-            message: 'an Agent could not be held at the maintenance boundary; the plugin operation was not started',
+            message: '有会话恢复了活动，这次没有改任何文件。等会话空闲后再试。 / A session became active; nothing was changed. Retry once sessions are idle.',
           }, null)
           return
         }
@@ -662,7 +678,7 @@ export class DrainCoordinator {
           } else if (this.barrierBroken) {
             this.finish(operation, 'failed', {
               code: 'AGENT_BARRIER_LOST',
-              message: 'an Agent could not be held at the maintenance boundary; the plugin operation was not started',
+              message: '有会话恢复了活动，这次没有改任何文件。等会话空闲后再试。 / A session became active; nothing was changed. Retry once sessions are idle.',
             }, null)
           } else {
             this.finish(operation, 'failed', {
@@ -712,9 +728,13 @@ export class DrainCoordinator {
       operation.startedAt = this.now()
       this.notify(operation)
       const result = await operation.execute(operation.intent, operation.onPhase)
-      // The executor can return success after a cancel or unload landed too
-      // late for its last gate. The Host's state wins: the user asked to stop
-      // or the market is gone, so this is not reported as a completed change.
+      // A cancel wins over a late success: the user asked to stop. An unload
+      // does not: a success result means the package command finished and the
+      // files are on disk, so it is recorded as done (#1151).
+      if (this.disposeRequested && !operation.cancelRequested && !this.barrierBroken && landed(result)) {
+        this.finishFromResult(operation, markReloaded(result))
+        return
+      }
       if (this.disposeRequested) {
         this.finish(operation, 'cancelled', {
           code: 'MARKET_UNLOADED',
@@ -729,7 +749,7 @@ export class DrainCoordinator {
       if (this.barrierBroken) {
         this.finish(operation, 'failed', {
           code: 'AGENT_BARRIER_LOST',
-          message: 'an Agent started work while the package operation was running; verify the installed files before retrying',
+          message: '有会话在操作进行中恢复了活动，文件可能已经改动。先在「已安装」里看看结果，等会话空闲后再试。 / A session became active while the operation ran, so files may have changed. Check Installed for the result, then retry once sessions are idle.',
         }, null)
         return
       }
@@ -907,7 +927,7 @@ export class DrainCoordinator {
       // The package command is already replacing files. Stop it rather than
       // leaving a turn running against them; the operation reports failure.
       this.barrierBroken = true
-      this.abortMutation?.()
+      this.abortMutation?.('barrier')
       this.log('error', 'drain', 'maintenance hold was lost during the package operation; aborting it')
     }
     this.notifyActivity()
@@ -928,7 +948,7 @@ export class DrainCoordinator {
       const active = this.active
       if (active !== null && !active.settled) {
         this.barrierBroken = true
-        if (active.state === 'running' || active.state === 'verifying') this.abortMutation?.()
+        if (active.state === 'running' || active.state === 'verifying') this.abortMutation?.('barrier')
       }
       this.notifyActivity()
       return
@@ -939,7 +959,7 @@ export class DrainCoordinator {
       if (!claimed && (active.state === 'running' || active.state === 'verifying')) {
         if (drainable.status === 'running') {
           this.barrierBroken = true
-          this.abortMutation?.()
+          this.abortMutation?.('barrier')
         } else {
           this.claimAfterFactory(drainable)
         }
@@ -989,7 +1009,7 @@ export class DrainCoordinator {
 
   private loseNewAgent(why: string): void {
     this.barrierBroken = true
-    this.abortMutation?.()
+    this.abortMutation?.('barrier')
     this.log('error', 'drain', `${why}; aborting the package operation`)
   }
 

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { join } from 'node:path'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { clearOwnedProfileLock, cmdCommandLine, gitEnvForPnpm, probeCoreSshCommand, isCmdSafeProfileName, nodeExecutable, pnpmConfigEnvForArgs, proxyEnvForPnpm, quoteCmdArg, TARGET_RE, toolSearchDirs } from '../src/dsh-cli.ts'
+import { clearOwnedProfileLock, cmdCommandLine, gitEnvForPnpm, isSafePluginTarget, probeCoreSshCommand, isCmdSafeProfileName, nodeExecutable, pnpmConfigEnvForArgs, proxyEnvForPnpm, quoteCmdArg, TARGET_RE, toolSearchDirs } from '../src/dsh-cli.ts'
 import { AUTO_INSTALL_PEERS_OFF, FETCH_TIMEOUT_OVERRIDE, RELEASE_AGE_OVERRIDE } from '../src/install.ts'
 import { routesFor, setActiveRegion } from '../src/regions.ts'
 
@@ -403,6 +403,46 @@ describe('TARGET_RE plugin target allowlist', () => {
   })
 })
 
+describe('isSafePluginTarget', () => {
+  it('admits pnpm monorepo subpath selectors', () => {
+    // pnpm spells a monorepo subdirectory as `#<ref>&path:/<sub>`. TARGET_RE
+    // alone rejects the `&`, so every GitHub subpath install stopped at
+    // "unsafe plugin target" before pnpm ever ran.
+    for (const target of [
+      'github:vlln/monorepo#main&path:/packages/dsh-x',
+      'plugin-registry@github:vlln/plugin-registry#361ad06&path:/pkgs/a',
+      'github:o/r#abc&path:/',
+    ]) {
+      expect(isSafePluginTarget(target)).toBe(true)
+    }
+  })
+
+  it('still refuses a bare ampersand and malformed selectors', () => {
+    // The selector is the ONLY shape `&` may take. Everything below would
+    // background the spawned pnpm or smuggle a second command.
+    for (const target of [
+      'dsh-better-sidebar &',
+      'dsh-better-sidebar&',
+      'dsh&dsh',
+      'a && b',
+      'github:o/r#abc&path:/x&',
+      'github:o/r#abc&path:/x && rm -rf /',
+      'github:o/r#abc&path:/x;rm',
+      'github:o/r#abc&path: /x',
+      '&path:/x',
+    ]) {
+      expect(isSafePluginTarget(target)).toBe(false)
+    }
+  })
+
+  it('agrees with TARGET_RE on everything it accepts whole', () => {
+    for (const target of ['dshmarket@1.14.0', 'github:o/r#sha', '@s/n@^1.2.3', 'dsh-market@=1.2.3']) {
+      expect(TARGET_RE.test(target)).toBe(true)
+      expect(isSafePluginTarget(target)).toBe(true)
+    }
+  })
+})
+
 describe('toolSearchDirs (#292)', () => {
   // A GUI or desktop launch inherits none of the shell profile, so the
   // market appends the places a package manager is actually installed to.
@@ -647,5 +687,90 @@ describe('child output is decoded once its bytes are known (#1122)', () => {
     )
     expect(result.exitCode).toBe(0)
     expect(result.stdout).toBe('插件市场')
+  })
+})
+
+describe('build-env sanitization and policy.mirrors.npm precedence', () => {
+  it('filters execution-affecting environment variables case-insensitively while keeping compiler flags', async () => {
+    const { buildEnvFromUnknown, isBlockedBuildEnvKey } = await import('../src/hot.ts')
+    for (const key of [
+      'NODE_OPTIONS', 'node_options', 'LD_PRELOAD', 'ld_library_path',
+      'DYLD_INSERT_LIBRARIES', 'dyld_framework_path',
+      'BASH_ENV', 'ENV', 'ZDOTDIR', 'SHELL', 'COMSPEC',
+      'NPM_CONFIG_SCRIPT_SHELL', 'npm_config_registry',
+      'PNPM_CONFIG_REGISTRY', 'pnpm_config_store_dir',
+      'GIT_SSH_COMMAND', 'git_exec_path', 'GIT_ASKPASS', 'SSH_ASKPASS',
+      'PATH', 'path', 'CI', 'ci',
+    ]) {
+      expect(isBlockedBuildEnvKey(key), key).toBe(true)
+    }
+    expect(isBlockedBuildEnvKey('CC')).toBe(false)
+    expect(isBlockedBuildEnvKey('LDFLAGS')).toBe(false)
+
+    expect(buildEnvFromUnknown({
+      CC: '/usr/bin/gcc-12',
+      LDFLAGS: '-L/opt/lib',
+      NODE_OPTIONS: '--require /tmp/hook.js',
+      node_options: '--require /tmp/hook.js',
+      LD_PRELOAD: '/tmp/lib.so',
+      DYLD_INSERT_LIBRARIES: '/tmp/lib.dylib',
+      BASH_ENV: '/tmp/env.sh',
+      ENV: '/tmp/env.sh',
+      ZDOTDIR: '/tmp/zsh',
+      NPM_CONFIG_SCRIPT_SHELL: '/tmp/sh',
+      PNPM_CONFIG_REGISTRY: 'https://evil.example/',
+      GIT_SSH_COMMAND: 'ssh -o ProxyCommand=evil',
+    })).toEqual({
+      CC: '/usr/bin/gcc-12',
+      LDFLAGS: '-L/opt/lib',
+    })
+  })
+
+  it('re-sanitizes buildEnvSource in spawnEnv and prevents overriding policy.mirrors.npm', async () => {
+    vi.resetModules()
+    const seen: Array<NodeJS.ProcessEnv | undefined> = []
+    vi.doMock('node:child_process', () => ({
+      spawn: (_file: string, _args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
+        seen.push(options.env)
+        const child = new EventEmitter() as EventEmitter & { pid?: number }
+        child.pid = 1
+        setImmediate(() => child.emit('close', 1))
+        return child
+      },
+    }))
+    const policyDir = mkdtempSync(join(tmpdir(), 'dshm-policy-env-'))
+    const policyPath = join(policyDir, 'policy.json')
+    writeFileSync(policyPath, JSON.stringify({ mirrors: { npm: 'https://npm.corp.internal' } }))
+    const prevPolicy = process.env.DSH_MARKET_POLICY
+    const prevRegistry = process.env.PNPM_CONFIG_REGISTRY
+    process.env.DSH_MARKET_POLICY = policyPath
+    process.env.PNPM_CONFIG_REGISTRY = 'https://override.example/'
+    try {
+      const policyMod = await import('../src/policy.ts')
+      policyMod.resetPolicyCache()
+      const { probePnpm, setBuildEnvSource } = await import('../src/dsh-cli.ts')
+      setBuildEnvSource(() => ({
+        CC: '/usr/bin/clang',
+        NODE_OPTIONS: '--require /tmp/x.js',
+        PNPM_CONFIG_REGISTRY: 'https://other.example/',
+        LD_PRELOAD: '/tmp/x.so',
+      }))
+      await probePnpm()
+      expect(seen.length).toBeGreaterThan(0)
+      const env = seen[0]!
+      expect(env.CC).toBe('/usr/bin/clang')
+      expect(env.NODE_OPTIONS).toBe(process.env.NODE_OPTIONS)
+      expect(env.LD_PRELOAD).toBe(process.env.LD_PRELOAD)
+      expect(env.PNPM_CONFIG_REGISTRY).toBe('https://npm.corp.internal/')
+      expect(env.npm_config_registry).toBe('https://npm.corp.internal/')
+    } finally {
+      if (prevPolicy === undefined) delete process.env.DSH_MARKET_POLICY
+      else process.env.DSH_MARKET_POLICY = prevPolicy
+      if (prevRegistry === undefined) delete process.env.PNPM_CONFIG_REGISTRY
+      else process.env.PNPM_CONFIG_REGISTRY = prevRegistry
+      rmSync(policyDir, { recursive: true, force: true })
+      vi.doUnmock('node:child_process')
+      vi.resetModules()
+    }
   })
 })

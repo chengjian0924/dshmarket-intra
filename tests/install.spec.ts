@@ -13,10 +13,11 @@ import {
   diagnosticsTail, failureDetail, FETCH_TIMEOUT_OVERRIDE, groupConflictsByOwner, hostNodeModulesRoot, installApplied,
   isHostPortCollision, isStaleUpdate, normalizedLinkTarget, parseIgnoredBuildEntries, parseIgnoredBuilds,
   parsePrepareKey, parsePrepareNotAllowed, pnpmNeverStarted, pnpmRefusedYoungRelease, refusedReleaseAgePackage, removeDanglingHostBridge,
-  retargetCollections, RELEASE_AGE_OVERRIDE, unwrapPnpmErrors, updateApplied, validateAddedPlugins, withHoistRecovery,
+  removeLeftoverProfileLink, retargetCollections, RELEASE_AGE_OVERRIDE, unwrapPnpmErrors, updateApplied, validateAddedPlugins, withHoistRecovery,
 } from '../src/install.ts'
 import { dropUnparseableBuildKeys, profileDir } from '../src/profile.ts'
 import * as profileHelpers from '../src/profile.ts'
+import { activeReleaseBlockers, forgetReleaseBlockerMemory } from '../src/release-blockers.ts'
 import { canCreateSymlink } from './symlink-support.ts'
 
 let home: string
@@ -691,10 +692,13 @@ describe('withHoistRecovery', () => {
     expect(result.stderr).toMatch(/还剩|约|小时|hour/i)
   })
 
-  it('still names the wait when pnpm did not include a publish time (#919)', async () => {
+  it('does not promise waiting will resolve an unknown publication time (#1363)', async () => {
     const run = async (): Promise<InstallResult> => ({ exitCode: 1, timedOut: false, stdout: '', stderr: AGE_VIOLATION_STDERR, cancelled: false })
     const result = await withHoistRecovery(run, 'desktop', ['add', 'thing'], undefined, { marketFlags: false })
-    expect(result.stderr).toContain('等这个版本过了等待期再更新一次即可')
+    expect(result.stderr).toContain('无法确认安全等待期结束时间')
+    expect(result.stderr).toContain('发布时间信息可能缺失')
+    expect(result.stderr).toContain('waiting alone may not help')
+    expect(result.stderr).not.toContain('等这个版本过了等待期再更新一次即可')
     expect(result.stderr).not.toMatch(/dsh web|plain dsh web/)
     expect(result.stderr).not.toMatch(/已自动放行重试|already retried|retries once with a one-shot/)
     expect(result.stderr).toContain('没有自动重试')
@@ -707,8 +711,40 @@ describe('withHoistRecovery', () => {
     const stderr = `[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] 1 lockfile entries failed verification:\n  thing@1.0.0 was published at ${published}, within the minimumReleaseAge cutoff`
     const run = async (): Promise<InstallResult> => ({ exitCode: 1, timedOut: false, stdout: '', stderr, cancelled: false })
     const result = await withHoistRecovery(run, 'desktop', ['add', 'thing'], dir, { marketFlags: false })
-    expect(result.stderr).toContain('等这个版本过了等待期再更新一次即可')
+    expect(result.stderr).toContain('无法确认安全等待期结束时间')
+    expect(result.stderr).not.toContain('等这个版本过了等待期再更新一次即可')
     expect(result.stderr).not.toMatch(/还剩 \d+ 小时|about \d+ hour/i)
+    expect(result.stderr).toContain('等待期配置无法确认')
+    expect(result.stderr).not.toContain('发布时间信息可能缺失')
+  })
+
+  it('names an unrelated refused dependency even when the publication time is unknown (#1363)', async () => {
+    const stderr = '[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] 1 lockfile entries failed verification:\n  other@1.0.0 was published at undefined, within the minimumReleaseAge cutoff'
+    const run = async (): Promise<InstallResult> => ({ exitCode: 1, timedOut: false, stdout: '', stderr, cancelled: false })
+    const result = await withHoistRecovery(run, 'desktop', ['add', 'thing'], undefined, { marketFlags: false })
+    expect(result.stderr).toContain('拦住你的是 other@1.0.0，不是你要装的这个插件')
+    expect(result.stderr).toContain('发布时间信息可能缺失')
+    expect(result.stderr).toContain('请导出日志反馈')
+    expect(result.stderr).not.toMatch(/还剩 \d+ 小时|about \d+ hour/i)
+  })
+
+  it('does not attribute another entry’s timestamp to a refusal with missing metadata (#1363)', async () => {
+    const published = new Date(Date.now() - 3_600_000).toISOString()
+    const stderr = `[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] 2 lockfile entries failed verification:\n  other@1.0.0 was published at undefined, within the minimumReleaseAge cutoff\n  thing@1.0.0 was published at ${published}, within the minimumReleaseAge cutoff`
+    const run = async (): Promise<InstallResult> => ({ exitCode: 1, timedOut: false, stdout: '', stderr, cancelled: false })
+    const result = await withHoistRecovery(run, 'desktop', ['add', 'thing'], undefined, { marketFlags: false })
+    expect(result.stderr).toContain('发布时间信息可能缺失')
+    expect(result.stderr).not.toMatch(/还剩 \d+ 小时|about \d+ hour/i)
+  })
+
+  it('distinguishes a timestamp contradicting the locally calculated wait (#1363)', async () => {
+    const published = new Date(Date.now() - 48 * 3_600_000).toISOString()
+    const stderr = `[ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION] 1 lockfile entries failed verification:\n  thing@1.0.0 was published at ${published}, within the minimumReleaseAge cutoff`
+    const run = async (): Promise<InstallResult> => ({ exitCode: 1, timedOut: false, stdout: '', stderr, cancelled: false })
+    const result = await withHoistRecovery(run, 'desktop', ['add', 'thing'], undefined, { marketFlags: false })
+    expect(result.stderr).toContain('与 pnpm 的拒绝结果不一致')
+    expect(result.stderr).not.toContain('发布时间信息可能缺失')
+    expect(result.stderr).not.toContain('现在再试一次即可')
   })
 
   it('uses the profile\'s own minimumReleaseAge window for the remaining wait (#919)', async () => {
@@ -941,6 +977,75 @@ describe('successful release-age cleanup (#883, #878)', () => {
     expect(readFileSync(workspace, 'utf8')).toBe(appended)
     // Failure cleanup can query the pnpm store, but must never retry an add.
     expect(calls.filter(args => args[0] === 'add')).toEqual([['add', 'thing@1.1.0']])
+  })
+
+  it('does not claim a retry that policy ruled out: the classifier\'s "already retried" sentence is replaced by the wait note (#1323)', async () => {
+    const dir = writeProfile({})
+    let adds = 0
+    const run = async (_profile: string, args: string[]): Promise<InstallResult> => {
+      if (args[0] === 'add') adds += 1
+      return { ...ok, exitCode: 1, stderr: '[ERR_PNPM_RESOLUTION_POLICY_VIOLATIONS_UNHANDLED] 1 resolution-policy violation was produced but no handleResolutionPolicyViolations callback was wired to react to them.' }
+    }
+    const result = await withHoistRecovery(run, 'desktop', ['add', 'thing@1.1.0'], dir,
+      { marketFlags: false, releaseAgeBypass: false, preserveProfilePolicy: true })
+    expect(adds).toBe(1)
+    expect(result.stderr).toMatch(/没有自动重试/)
+    expect(result.stderr).toMatch(/no automatic retry happens here/)
+    expect(result.stderr).not.toMatch(/已自动放行重试一次/)
+    expect(result.stderr).not.toMatch(/retries once with a one-shot bypass/)
+  })
+
+  it('infers and records a drifted young dependency on RESOLUTION_POLICY_VIOLATIONS_UNHANDLED and names it with remaining wait (#1323)', async () => {
+    const dir = writeProfile({ 'dsh-context': '0.87.1', 'dsh-connect-workbuddy': '5.32.0' })
+    writeFileSync(join(dir, 'pnpm-lock.yaml'), [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      '      dsh-context:',
+      '        specifier: 0.87.1',
+      '        version: 0.87.1',
+      '      dsh-connect-workbuddy:',
+      '        specifier: 5.31.6',
+      '        version: 5.31.6',
+      'packages:',
+      '  dsh-context@0.87.1: {}',
+      '  dsh-connect-workbuddy@5.31.6: {}',
+    ].join('\n'))
+    const publishedAt = new Date(Date.now() - 19 * 3_600_000).toISOString()
+    const expectedReadyAt = new Date(Date.parse(publishedAt) + 24 * 3_600_000).toISOString()
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      if (String(input).endsWith('/dsh-connect-workbuddy')) {
+        return new Response(JSON.stringify({
+          versions: { '5.31.6': {}, '5.32.0': {} },
+          time: { '5.32.0': publishedAt },
+        }), { status: 200 })
+      }
+      return new Response('', { status: 404 })
+    }))
+    try {
+      forgetReleaseBlockerMemory()
+      const run = async (): Promise<InstallResult> => ({
+        ...ok,
+        exitCode: 1,
+        stderr: '[ERR_PNPM_RESOLUTION_POLICY_VIOLATIONS_UNHANDLED] 1 resolution-policy violation was produced but no handleResolutionPolicyViolations callback was wired to react to them.',
+      })
+      const result = await withHoistRecovery(run, 'desktop', ['add', 'dsh-context@0.87.2'], dir,
+        { marketFlags: false, releaseAgeBypass: false, preserveProfilePolicy: true })
+      expect(activeReleaseBlockers(dir)).toEqual([{
+        name: 'dsh-connect-workbuddy',
+        version: '5.32.0',
+        publishedAt,
+        readyAt: expectedReadyAt,
+      }])
+      expect(result.stderr).toContain('dsh-connect-workbuddy@5.32.0')
+      expect(result.stderr).toMatch(/大约还需 \d+ 小时|about \d+ hour/)
+      expect(result.stderr).toMatch(/没有自动重试/)
+      expect(result.stderr).toMatch(/no automatic retry happens here/)
+    } finally {
+      vi.unstubAllGlobals()
+      forgetReleaseBlockerMemory()
+    }
   })
 
   it.each([
@@ -1633,5 +1738,47 @@ describe('naming the package pnpm actually refused (#944)', () => {
     expect(refusedReleaseAgePackage('')).toBeNull()
     // An unrelated package name that pnpm never attributed to a publish time.
     expect(refusedReleaseAgePackage('dsh-loop@1.2.0 could not be resolved')).toBeNull()
+  })
+})
+
+describe('removeLeftoverProfileLink (#1191)', () => {
+  const linkKind = process.platform === 'win32' ? 'junction' : 'dir'
+
+  it.runIf(canCreateSymlink('dir'))('unlinks a link the uninstall left behind and spares the checkout it points at', () => {
+    const dir = writeProfile({})
+    const checkout = join(home, 'checkout', 'my-plugin')
+    mkdirSync(checkout, { recursive: true })
+    writeFileSync(join(checkout, 'package.json'), '{"name":"my-plugin"}')
+    mkdirSync(join(dir, 'node_modules'), { recursive: true })
+    const link = join(dir, 'node_modules', 'my-plugin')
+    symlinkSync(checkout, link, linkKind)
+
+    expect(removeLeftoverProfileLink('web', 'my-plugin', dir)).toBe(checkout)
+
+    expect(() => lstatSync(link)).toThrow()
+    expect(existsSync(join(checkout, 'package.json'))).toBe(true)
+  })
+
+  it.runIf(canCreateSymlink('dir'))('keeps a link the manifest still lists', () => {
+    const dir = writeProfile({ 'my-plugin': 'link:../checkout' })
+    const checkout = join(home, 'checkout2')
+    mkdirSync(checkout, { recursive: true })
+    mkdirSync(join(dir, 'node_modules'), { recursive: true })
+    const link = join(dir, 'node_modules', 'my-plugin')
+    symlinkSync(checkout, link, linkKind)
+
+    expect(removeLeftoverProfileLink('web', 'my-plugin', dir)).toBeNull()
+
+    expect(lstatSync(link).isSymbolicLink()).toBe(true)
+  })
+
+  it('never touches a real directory or a missing entry', () => {
+    const dir = writeProfile({})
+    writePkg(dir, 'real-plugin', { name: 'real-plugin' })
+
+    expect(removeLeftoverProfileLink('web', 'real-plugin', dir)).toBeNull()
+    expect(removeLeftoverProfileLink('web', 'absent', dir)).toBeNull()
+
+    expect(existsSync(join(dir, 'node_modules', 'real-plugin', 'package.json'))).toBe(true)
   })
 })

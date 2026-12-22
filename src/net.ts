@@ -31,7 +31,8 @@
  */
 
 import { Agent, EnvHttpProxyAgent, fetch as undiciFetch } from 'undici'
-import { assertOfflineReachable } from './offline.ts'
+import { authorizationFor } from './npmrc.ts'
+import { assertOfflineReachable } from './intranet.ts'
 
 /**
  * Hand the host's own undici the dispatcher our import took (#861).
@@ -135,7 +136,7 @@ let directAgent: Agent | null = null
  */
 export async function marketFetch(
   url: string,
-  init?: { signal?: AbortSignal; headers?: Record<string, string>; method?: 'GET' | 'HEAD'; redirect?: 'follow' | 'manual' },
+  given?: { signal?: AbortSignal; headers?: Record<string, string>; method?: 'GET' | 'HEAD' | 'POST'; body?: string; redirect?: 'follow' | 'manual' },
 ): Promise<Response> {
   // The one gate in front of every request this module makes, and therefore
   // in front of every public host the market knows: in intranet mode a
@@ -145,6 +146,13 @@ export async function marketFetch(
   // there are two dozen call sites and one of them would eventually be
   // missed, which is precisely the bug that would be hardest to notice.
   assertOfflineReachable(url)
+  // A private npm registry's credential (an `.npmrc` scope routes there) rides
+  // along; a caller that set its own Authorization keeps it. A cross-origin
+  // redirect drops the header again, per the fetch spec.
+  const credential = given?.headers !== undefined && Object.keys(given.headers).some(name => name.toLowerCase() === 'authorization')
+    ? null
+    : authorizationFor(url)
+  const init = credential === null ? given : { ...given, headers: { ...given?.headers, authorization: credential } }
   // A service on this machine is not behind the machine's proxy.
   //
   // The intranet deployment this market now supports serves its registry on

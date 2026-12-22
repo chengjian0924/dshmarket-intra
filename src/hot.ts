@@ -16,13 +16,17 @@
  * for the in-tree precedent).
  */
 
-import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { isUpdateCheckIntervalHours, type UpdateCheckIntervalHours } from './update-notification-settings.ts'
+import type { FiberState } from '@deepseek-ai/cordis'
 import { asChannel, type Channel } from './channels.ts'
 import { asRegion, normalizeGithubProxy, normalizeNpmRegistry, type Region } from './regions.ts'
+import { findDshInstallDir } from './dsh-install.ts'
 import { logEvent } from './log.ts'
+import { MAX_USER_CATALOGS, validUserCatalog, type UserCatalog } from './catalogs.ts'
 import { bundlePatchTargets, declaredBundlePatchFiles, entryArtifactExists } from './profile.ts'
 
 interface HotRow {
@@ -35,13 +39,43 @@ interface PluginHandle {
   dispose(): Promise<unknown> | void
 }
 
-interface HotContext {
-  plugin(plugin: unknown, config: unknown): PluginHandle
-  logger?: { info?(message: string): void; warn(message: string): void }
+/** One structured record delivered to a host logger exporter (cordis `Message`). */
+interface HostLogMessage {
+  name?: unknown
+  type?: unknown
+  args?: unknown
 }
 
 /**
- * Profile-scoped resolution for hot-mount rows: turn a bare package name into
+ * Sink shape accepted by cordis' `LoggerService.exporter`.
+ *
+ * `levels` is not optional decoration: the service skips a record before it
+ * ever reaches `export` when
+ * `(levels[name] ?? levels.default ?? logger.level ?? 1) < record.level`.
+ * The default threshold is `1`, and `warn` is level `2` — a sink that leaves
+ * `levels` out never sees a single warning.
+ */
+interface HostLogSink {
+  levels?: Record<string, number>
+  export(message: HostLogMessage): void
+}
+
+interface HotContext {
+  plugin(plugin: unknown, config: unknown): PluginHandle
+  logger?: {
+    info?(message: string): void
+    warn(message: string): void
+    /**
+     * Optional structured sink: cordis' `LoggerService.exporter` hands over
+     * every record the process logs and returns a disposer. Absent on hosts
+     * whose logger is a bare object, and on test doubles.
+     */
+    exporter?(sink: HostLogSink): unknown
+  }
+}
+
+/**
+ * Profile-scoped resolution for hot-mount imports: turn a bare package name into
  * the absolute `file://` entry URL of the package just installed into
  * `profileDir`.
  *
@@ -55,7 +89,7 @@ interface HotContext {
  * back to "restart required", blaming the plugin for what is a resolution
  * anchor problem.
  *
- * Resolving the row name HERE, against the profile the package was actually
+ * Resolving the module at import time, against the profile it was actually
  * installed into, is anchor-independent: `require.resolve` walks
  * `profileDir/node_modules` natively, so the tree hands the loader a
  * `file://` URL needing no further resolution. Non-bare specifiers (relative
@@ -67,8 +101,8 @@ interface HotContext {
  * whose entry cannot be located via `require.resolve` (no `main`/exports —
  * the market's own `entryArtifactExists` heuristic covers those shapes before
  * an install is accepted) is not something this resolver should guess about.
- * Client-only shims never reach this function (their rows are replaced by a
- * no-op host module before the file is written).
+ * Client-only shims never reach this function: their import returns a no-op
+ * host module before attempting package resolution.
  */
 export function resolveProfileEntry(profileDir: string, name: string): string {
   if (!name || name.startsWith('.') || name.startsWith('cordis:') || name.startsWith('file://')) return name
@@ -88,7 +122,7 @@ export function resolveProfileEntry(profileDir: string, name: string): string {
   }
 }
 
-// File URLs may contain apostrophes; YAML single-quoted scalars escape them by doubling.
+// Row names and ids may contain apostrophes; YAML single-quoted scalars double them.
 function yamlSingleQuoted(value: string): string {
   return value.replace(/'/g, "''")
 }
@@ -104,6 +138,42 @@ const HOT_DIR = '.dsh-market'
 const HOT_MOUNT_TIMEOUT_MS = Number(process.env.DSH_MARKET_HOT_MOUNT_TIMEOUT_MS) || 10000
 
 let hotTreeClass: unknown | null | undefined
+
+// Cordis declares FiberState as a const enum, so the installed host exposes its numeric values.
+const FAILED_FIBER_STATE: FiberState.FAILED = 3
+
+/**
+ * Whether a loader entry's fiber is alive (not failed, disposed, or unloading).
+ *
+ * `cordis-plugin-loader` keeps the disposed or failed `Fiber` instance on
+ * `entry.fiber` instead of clearing it to `undefined` (`uid` becomes `null`
+ * and `state` becomes FAILED=3 / DISPOSED=4 / UNLOADING=5). Checking only
+ * `entry.fiber !== undefined` treated stopped and failed entries as live
+ * (#1317). Test fakes and older loaders that omit `state`/`uid` (`fiber: {}`)
+ * still count as live.
+ */
+export function isLiveFiber(fiber: unknown): boolean {
+  if (fiber === null || typeof fiber !== 'object') return false
+  const candidate = fiber as { uid?: number | null; state?: number }
+  if (candidate.uid === null) return false
+  if (typeof candidate.state === 'number' && candidate.state >= FAILED_FIBER_STATE) return false
+  return true
+}
+
+/** The parts of a loader entry used for reporting activation and unmounting. */
+interface HotEntry {
+  readonly id?: string
+  readonly fiber?: { readonly state: number }
+  update(options: { disabled: boolean }, create: boolean, force: boolean): Promise<unknown>
+}
+interface HotEntryTree {
+  entries(): Iterable<HotEntry>
+}
+
+/** Live hot-mount trees by input file URL, so an unmount can reach the entries. */
+const hotTrees = new Map<string, HotEntryTree>()
+/** Package name -> the input file URL of its live hot mount. */
+const hotTreeOf = new Map<string, string>()
 
 /**
  * The Include subclass, built once per process; null when the loader's include
@@ -133,11 +203,18 @@ async function loadHotTreeClass(): Promise<unknown | null> {
     const Include = mod.Include
     if (Include === undefined) throw new Error('no Include export')
     class MarketHotTree extends Include {
+      private readonly profileDir: string
+      constructor(...args: never[]) {
+        super(...args)
+        const path = (args[1] as { path: string }).path
+        this.profileDir = dirname(dirname(fileURLToPath(path)))
+        hotTrees.set(path, this as unknown as HotEntryTree)
+      }
       /** Runtime-only mount list; the bundle layer owns persistence. */
       override write(): void {}
       override import(name: string, getOuterStack?: () => string[]): unknown {
         if (shimNames.has(name)) return { name, apply: () => {} }
-        return super.import(name, getOuterStack)
+        return super.import(resolveProfileEntry(this.profileDir, name), getOuterStack)
       }
     }
     hotTreeClass = MarketHotTree
@@ -191,6 +268,20 @@ export interface PatchScan {
   blocker: PatchBlocker | null
   /** The key that stopped the scan, when there is one to name. */
   key?: string
+  /**
+   * For a `disabled`/`enabled` row, whether the patch leaves that row off.
+   * Undefined when the value is not a literal (`!!js …`): the scan cannot
+   * evaluate an expression, and guessing "switched off" there is how
+   * `disabled: false` came to read as "that row stays off" (#1382).
+   */
+  off?: boolean
+}
+
+/** Whether a literal `disabled`/`enabled` value leaves the row off. */
+function switchLeavesOff(key: string, value: string | undefined): boolean | undefined {
+  const literal = /^\s*(['"]?)(true|false)\1\s*$/.exec(value ?? '')
+  if (literal === null) return undefined
+  return key === 'enabled' ? literal[2] === 'false' : literal[2] === 'true'
 }
 
 export function scanPatch(patchText: string): PatchScan {
@@ -228,10 +319,20 @@ export function scanPatch(patchText: string): PatchScan {
       pending = null
       continue
     }
-    const leaf = /^\s*(?:-\s+)?([A-Za-z_][\w-]*)\s*:/.exec(line)
+    const leaf = /^\s*(?:-\s+)?([A-Za-z_][\w-]*)\s*:(.*)$/.exec(line)
     const key = leaf?.[1]
+    // A row at column 0 overrides an existing entry, so every field an insert
+    // row may carry is legal here — `name` included. An override row has no
+    // `pending` for the shape above to fill, so its own `name` line fell into
+    // the leaf fallback and was reported as "a row beyond plain inserts (name)"
+    // — while the `disabled`/`config` line right below it was the real cause.
+    // And because the scan stops at the first body line it cannot read, the
+    // sentence flipped when a plugin reordered those two fields (#1382).
+    if (key === 'name' && topLevelRow) continue
     if (key === 'config') return { rows, blocker: 'config', key }
-    if (key === 'disabled' || key === 'enabled') return { rows, blocker: 'disabled', key }
+    if (key === 'disabled' || key === 'enabled') {
+      return { rows, blocker: 'disabled', key, off: switchLeavesOff(key, leaf?.[2]) }
+    }
     return { rows, blocker: 'other', key }
   }
   if (pending !== null) return { rows, blocker: 'incomplete' }
@@ -248,11 +349,21 @@ export function scanPatch(patchText: string): PatchScan {
  * cause and what happens next. Shared by the hot mount and the activation
  * verdict so the two cannot drift apart on the same fact again.
  */
-export function patchBlockerReason(blocker: PatchBlocker, key?: string): string {
+export function patchBlockerReason(blocker: PatchBlocker, key?: string, off?: boolean): string {
   switch (blocker) {
     case 'config':
       return 'bundle patch 里有 config 块,热挂载只重放纯 insert 行;重启后由 bundle 层按原样加载 / the bundle patch has a config block; hot-mount replays plain insert rows only — a restart loads the bundle as written'
     case 'disabled':
+      // #1382: the off sentence is only true when the value says off. A row
+      // the patch explicitly keeps on (`disabled: false`, `enabled: true`)
+      // was told the opposite of what it does; an expression cannot be read
+      // at all, so there the sentence stays silent about on/off.
+      if (off === false) {
+        return '这个包的 patch 用开关字段(disabled/enabled)把这一行打开着,热挂载不重放开关行;重启后由 bundle 层按原样加载,这一行是开着的 / the patch keeps this row switched on through a switch field; hot-mount does not replay switch rows — a restart loads the bundle as written, with that row on'
+      }
+      if (off === undefined) {
+        return '这个包的 patch 带开关字段(disabled/enabled),热挂载不重放开关行;重启后由 bundle 层按原样加载 / the patch carries a switch field; hot-mount does not replay switch rows — a restart loads the bundle as written'
+      }
       return '这个包有一行被关掉了(disabled),热挂载不重放开关行;重启后按原样加载,那一行仍然是关的 / one of its rows is switched off (disabled); hot-mount does not replay switch rows — a restart loads the bundle as written and that row stays off'
     case 'incomplete':
       return 'bundle patch 里有一行 id 没有配 name,市场读不懂这一行;重启后由 bundle 层按原样加载,仍不生效就修这个包的 patch / a row has an id but no name, so the market cannot read it — a restart loads the bundle as written; fix the package patch if it still does not work'
@@ -282,6 +393,11 @@ export function cleanHotDir(profileDir: string): void {
 
 function stateFile(profileDir: string): string {
   return join(profileDir, HOT_DIR, 'state.json')
+}
+
+/** Absolute path to the profile's persisted market state file. */
+export function marketStatePath(profileDir: string): string {
+  return stateFile(profileDir)
 }
 
 /** Persisted market state: the generic disable list plus custom groups. */
@@ -347,6 +463,14 @@ export interface MarketState {
    */
   favorites?: string[]
   /**
+   * Extra catalogs the user added in the settings card: a URL or an absolute
+   * file path each, nothing secret. Optional on the way in like `favorites`
+   * (omitted means "the caller has nothing to say"); an explicit empty list
+   * is how the last one is removed. Ignored while the policy sets
+   * `userCatalogs: false`.
+   */
+  userCatalogs?: UserCatalog[]
+  /**
    * Package names the user hid from Discover and Themes (#657).
    *
    * Local, per-profile, reversible. The Hidden tab lists the same names so
@@ -373,6 +497,10 @@ export interface MarketState {
    * An empty array is how the last name is removed.
    */
   updateExempt?: string[]
+  /** Background update checks run only after an explicit opt-in. */
+  backgroundUpdateChecks?: boolean
+  /** Polling cadence; absent or invalid legacy values use the six-hour default. */
+  backgroundUpdateIntervalHours?: UpdateCheckIntervalHours
   /** User-supplied HTTPS prefix used when the built-in GitHub routes fail. */
   githubProxy?: string
   /**
@@ -402,11 +530,10 @@ export interface MarketState {
   /**
    * Whether the market still lists its own page in Settings (#1015).
    *
-   * Absent means shown. Only an explicit `false` is stored, unlike
-   * `sidebarEntry`: this entry has always been on, and every host before
-   * 0.2.1 offers it as the only door, so an absent field is the ordinary
-   * case rather than an unanswered question. Turning it back on clears the
-   * field so a later default change still reaches users who never touched it.
+   * Absent means "not chosen": hidden wherever the Plugins page tab or the
+   * sidebar row is a way in, shown where it is the only one (a host before
+   * 0.2.1). Both answers are stored, like `sidebarEntry`, so turning it on
+   * keeps it on.
    */
   settingsSection?: boolean
   /**
@@ -449,6 +576,32 @@ export interface MarketState {
    * src/dsh-cli.ts spawnEnv for the precedence once it reaches a child.
    */
   buildEnv?: Record<string, string>
+
+  /**
+   * When this market installed or last updated each package (#1142/#1121).
+   *
+   * A row in the installed list has no time of its own. `node_modules/<pkg>`
+   * mtime is not one (pnpm rewrites it on every install, so a batch all
+   * shares one instant) and `.plugin-manager/logs/operation-*` is a log with
+   * a retention policy, not a field. So the market writes its own stamps at
+   * the two moments it knows: an install it ran, and an update that landed.
+   *
+   * Two consequences worth stating in the shape itself:
+   * - A package installed anywhere else (the CLI, the host's plugins page) has
+   *   no entry, and displaying a guessed one would be worse than displaying
+   *   nothing: "按安装时间排" would then be an ordering of guesses.
+   * - Keys carry no profile: the file is per profile already, and a copied
+   *   profile inheriting another's timestamps would be inventing history.
+   */
+  installTimes?: Record<string, InstallTimes>
+}
+
+/** One package's market-recorded timestamps, both ISO 8601. */
+export interface InstallTimes {
+  /** When this market installed the package. Absent when it did not. */
+  installedAt?: string
+  /** When an update of it last landed. Absent when it never updated here. */
+  updatedAt?: string
 }
 
 /** Why a package is no longer declared, and what to put back. */
@@ -466,9 +619,9 @@ export interface BrokenPlugin {
   at: string
 }
 
-export type BrokenReason = 'incomplete-build-locked' | 'incomplete-build-cancelled'
+export type BrokenReason = 'incomplete-build-locked' | 'incomplete-build-cancelled' | 'declaration-removed'
 
-const BROKEN_REASONS = new Set<string>(['incomplete-build-locked', 'incomplete-build-cancelled'])
+const BROKEN_REASONS = new Set<string>(['incomplete-build-locked', 'incomplete-build-cancelled', 'declaration-removed'])
 
 /** The on-disk shape of {@link MarketState.brokenPlugins}, sanitized. */
 function brokenPluginsFromUnknown(value: unknown): Record<string, BrokenPlugin> | undefined {
@@ -517,6 +670,18 @@ function favoriteUrls(value: unknown): string[] {
   return uniqueStrings(value).filter(url => url.startsWith('http://') || url.startsWith('https://'))
 }
 
+/** Saved user catalogs: well-formed, de-duplicated, capped; stored state is untrusted. */
+function userCatalogsFromUnknown(value: unknown): UserCatalog[] {
+  if (!Array.isArray(value)) return []
+  const out: UserCatalog[] = []
+  for (const raw of value) {
+    const entry = validUserCatalog(raw)
+    if (entry !== null && !out.some(other => other.id === entry.id)) out.push(entry)
+    if (out.length >= MAX_USER_CATALOGS) break
+  }
+  return out
+}
+
 /** Package names, non-empty, order preserved, capped. */
 function cappedPackageNames(value: unknown, cap: number): string[] {
   const trimmed = Array.isArray(value)
@@ -535,6 +700,64 @@ function updateExemptNames(value: unknown): string[] {
   return cappedPackageNames(value, MAX_UPDATE_EXEMPT)
 }
 
+/**
+ * Upper bound on the install-time map (#1142). One entry per package the
+ * market itself installed, and a profile with 500 of those is already an
+ * outlier; the cap keeps state.json from growing with every plugin the user
+ * ever tried and removed.
+ */
+export const MAX_INSTALL_TIMES = 500
+
+/** An ISO 8601 timestamp, normalized; anything else is "not recorded". */
+function installTimestamp(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value === '') return undefined
+  const at = Date.parse(value)
+  if (!Number.isFinite(at)) return undefined
+  return new Date(at).toISOString()
+}
+
+/**
+ * Sanitize the stored install-time map. A hand-edited file is not trusted:
+ * a key that is not a name, a value that is not an object, and a stamp that
+ * is not a timestamp are all dropped rather than carried into the UI, where
+ * an unparseable date would sort as `NaN` and land in the middle of the list.
+ *
+ * The cap keeps the entries with the most recent activity, not the first
+ * ones written: the map is a lookup for "when did I install this", and the
+ * oldest 50 installs are exactly the ones nobody is asking about.
+ */
+function installTimesFromUnknown(value: unknown): Record<string, InstallTimes> | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const out: Record<string, InstallTimes> = {}
+  for (const [name, raw] of Object.entries(value)) {
+    if (name === '' || name.length > MAX_BLOCKED_NAME) continue
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const record = raw as { installedAt?: unknown; updatedAt?: unknown }
+    const installedAt = installTimestamp(record.installedAt)
+    const updatedAt = installTimestamp(record.updatedAt)
+    // An entry with neither stamp says nothing; keeping it would list a row
+    // that looks known and sorts nowhere.
+    if (installedAt === undefined && updatedAt === undefined) continue
+    out[name] = {
+      ...(installedAt === undefined ? {} : { installedAt }),
+      ...(updatedAt === undefined ? {} : { updatedAt }),
+    }
+  }
+  const names = Object.keys(out)
+  if (names.length === 0) return undefined
+  return trimInstallTimes(out)
+}
+
+/** Keep the cap, dropping the entries nobody is asking about (oldest first). */
+function trimInstallTimes(map: Record<string, InstallTimes>): Record<string, InstallTimes> | undefined {
+  const names = Object.keys(map)
+  if (names.length === 0) return undefined
+  if (names.length <= MAX_INSTALL_TIMES) return map
+  const stamp = (entry: InstallTimes): number => Date.parse(entry.updatedAt ?? entry.installedAt ?? '')
+  const recent = names.sort((a, b) => stamp(map[b]!) - stamp(map[a]!)).slice(0, MAX_INSTALL_TIMES)
+  return Object.fromEntries(recent.map(name => [name, map[name]!]))
+}
+
 /** A POSIX-looking environment variable name: the name part of `KEY=value`. */
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
@@ -542,29 +765,102 @@ const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 const MAX_ENV_VALUE = 4096
 
 /**
+ * Environment variables that alter runtime code loading, shell startup, git
+ * execution hooks, or package-manager configuration. Allowing arbitrary HTTP
+ * callers (or persisted state.json) to inject these into spawned `pnpm` /
+ * `dsh plugin` processes would turn the compiler-flag editor (#336) into
+ * arbitrary code execution and a bypass of policy.json and build approvals.
+ */
+const BLOCKED_BUILD_ENV_KEYS = new Set([
+  'PATH',
+  'CI',
+  // Node / Electron runtime hooks
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'NODE_REPL_EXTERNAL_MODULE',
+  'NODE_ICU_DATA',
+  'NODE_V8_COVERAGE',
+  'ELECTRON_RUN_AS_NODE',
+  // Shell startup / command-resolution hooks
+  'BASH_ENV',
+  'ENV',
+  'ZDOTDIR',
+  'SHELL',
+  'SHELLOPTS',
+  'PS4',
+  'PROMPT_COMMAND',
+  'IFS',
+  'CDPATH',
+  'FPATH',
+  'COMSPEC',
+  'PATHEXT',
+  // Git / SSH command execution hooks
+  'GIT_SSH',
+  'GIT_SSH_COMMAND',
+  'GIT_EXEC_PATH',
+  'GIT_TEMPLATE_DIR',
+  'GIT_ASKPASS',
+  'SSH_ASKPASS',
+  'GIT_EXTERNAL_DIFF',
+  'GIT_PAGER',
+  'GIT_EDITOR',
+  'GIT_PROXY_COMMAND',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_CONFIG_COUNT',
+  // Linker / glibc / scripting runtime injection
+  'GCONV_PATH',
+  'LOCPATH',
+  'HOSTALIASES',
+  'RESOLV_HOST_CONF',
+  'PERL5OPT',
+  'PERL5LIB',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'RUBYLIB',
+  'JAVA_TOOL_OPTIONS',
+  '_JAVA_OPTIONS',
+])
+
+const BLOCKED_BUILD_ENV_PREFIXES = [
+  'LD_',
+  'DYLD_',
+  'NPM_CONFIG_',
+  'PNPM_CONFIG_',
+  'COREPACK_',
+  'YARN_',
+  'GIT_CONFIG_KEY_',
+  'GIT_CONFIG_VALUE_',
+  'BASH_FUNC_',
+]
+
+/** Whether `key` is blocked from user-supplied buildEnv overrides (case-insensitive). */
+export function isBlockedBuildEnvKey(key: string): boolean {
+  const upper = key.toUpperCase()
+  if (BLOCKED_BUILD_ENV_KEYS.has(upper)) return true
+  return BLOCKED_BUILD_ENV_PREFIXES.some(prefix => upper.startsWith(prefix))
+}
+
+/**
  * Sanitize an untrusted build-env map (state.json, or the card route's body)
  * into the shape spawnEnv can merge.
  *
  * An empty map and a non-object both read as undefined: clearing the card
  * must inherit the composition, and a blank line in state.json must not
- * disable every pinned variable. Only the merge precedence in
- * src/dsh-cli.ts spawnEnv — never this — protects PATH and CI, but a value
- * a user typed for them would silently do nothing there, so it is rejected
- * here with a reason instead.
- *
- * `GIT_ASKPASS` and `SSH_ASKPASS` are deliberately NOT rejected, though they
- * are the two names that can re-open a credential prompt: pointing them at a
- * program is the supported non-interactive way to answer one, and #587/#596
- * close the *terminal* fallback (GIT_TERMINAL_PROMPT, BatchMode) rather than
- * the program one. A user who pins these has already said where the answer
- * comes from; a user who does not still gets the closed prompt.
+ * disable every pinned variable. Execution-affecting variables (PATH, CI,
+ * NODE_OPTIONS, LD_*, DYLD_*, BASH_ENV, NPM_CONFIG_*, PNPM_CONFIG_*,
+ * GIT_SSH_COMMAND, etc.) are dropped case-insensitively here and again in
+ * spawnEnv as defense in depth.
  */
 export function buildEnvFromUnknown(value: unknown): Record<string, string> | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
   const out: Record<string, string> = {}
   for (const [key, raw] of Object.entries(value)) {
     if (!ENV_KEY_RE.test(key)) continue
-    if (key === 'PATH' || key === 'CI') continue
+    if (isBlockedBuildEnvKey(key)) continue
     if (typeof raw !== 'string') continue
     const entry = raw.trim()
     if (entry === '') continue
@@ -597,12 +893,16 @@ export function readMarketState(profileDir: string): MarketState {
       buildEnv?: unknown
       notes?: unknown
       favorites?: unknown
+      userCatalogs?: unknown
       blocked?: unknown
       updateExempt?: unknown
+      backgroundUpdateChecks?: unknown
+      backgroundUpdateIntervalHours?: unknown
       brokenPlugins?: unknown
       sidebarEntry?: unknown
       settingsSection?: unknown
       pluginsTab?: unknown
+      installTimes?: unknown
     }
     const disabled = uniqueStrings(state.disabled !== undefined ? state.disabled : state.disabledSkins)
     const groups: Record<string, string[]> = {}
@@ -620,8 +920,10 @@ export function readMarketState(profileDir: string): MarketState {
       }
     }
     const githubProxy = normalizeGithubProxy(state.githubProxy)
+    const userCatalogs = userCatalogsFromUnknown(state.userCatalogs)
     const npmRegistry = normalizeNpmRegistry(state.npmRegistry) ?? undefined
     const brokenPlugins = brokenPluginsFromUnknown(state.brokenPlugins)
+    const installTimes = installTimesFromUnknown(state.installTimes)
     // The order and the map are two halves of one fact, and a state file can
     // carry them out of step (#964): the UI then lists a group the routes
     // cannot find, so "assign to" and even "delete" answer group-not-found
@@ -645,16 +947,18 @@ export function readMarketState(profileDir: string): MarketState {
       favorites: favoriteUrls(state.favorites),
       blocked: blockedNames(state.blocked),
       updateExempt: updateExemptNames(state.updateExempt),
+      ...(typeof state.backgroundUpdateChecks === 'boolean' ? { backgroundUpdateChecks: state.backgroundUpdateChecks } : {}),
+      ...(isUpdateCheckIntervalHours(state.backgroundUpdateIntervalHours) ? { backgroundUpdateIntervalHours: state.backgroundUpdateIntervalHours } : {}),
       ...(githubProxy === null ? {} : { githubProxy }),
+      ...(userCatalogs.length === 0 ? {} : { userCatalogs }),
       ...(npmRegistry === undefined ? {} : { npmRegistry }),
       ...(brokenPlugins === undefined ? {} : { brokenPlugins }),
+      ...(installTimes === undefined ? {} : { installTimes }),
       // true AND false are both preserved: on a host with no settings page
       // this switch is the market's only entry, so "the user turned it off"
       // must be distinguishable from "nobody has chosen yet" (#846).
       ...(typeof state.sidebarEntry === 'boolean' ? { sidebarEntry: state.sidebarEntry } : {}),
-      // Only `false` is a stored answer here: shown is the default, and a
-      // state file that says anything else reads as "never touched".
-      ...(state.settingsSection === false ? { settingsSection: false } : {}),
+      ...(typeof state.settingsSection === 'boolean' ? { settingsSection: state.settingsSection } : {}),
       ...(state.pluginsTab === false ? { pluginsTab: false } : {}),
       buildEnv: buildEnvFromUnknown(state.buildEnv),
     }
@@ -727,6 +1031,17 @@ function publishFile(path: string, contents: string): void {
  * the whole document" safe for callers that only hold part of it.
  */
 export function writeMarketState(profileDir: string, state: MarketState): void {
+  writeState(profileDir, state, false)
+}
+
+/**
+ * `ownStamps` is true only for the three stamp functions below. Every other
+ * writer holds a whole-state object that may be minutes old (the routes keep
+ * one from boot and save it whole, #435), so a stamp it carries is a stale
+ * copy: letting it through put the install date of the last install back to
+ * what boot saw.
+ */
+function writeState(profileDir: string, state: MarketState, ownStamps: boolean): void {
   mkdirSync(join(profileDir, HOT_DIR), { recursive: true, mode: 0o700 })
   const onDisk = readMarketState(profileDir)
   // `?? {}` only for the type: MarketState declares notes optional, while
@@ -741,8 +1056,11 @@ export function writeMarketState(profileDir: string, state: MarketState): void {
     ? state.regionAuto
     : onDisk.regionAuto
   const favorites = state.favorites ?? onDisk.favorites ?? []
+  const userCatalogs = state.userCatalogs ?? onDisk.userCatalogs ?? []
   const blocked = state.blocked ?? onDisk.blocked ?? []
   const updateExempt = state.updateExempt ?? onDisk.updateExempt ?? []
+  const backgroundUpdateChecks = state.backgroundUpdateChecks ?? onDisk.backgroundUpdateChecks
+  const backgroundUpdateIntervalHours = state.backgroundUpdateIntervalHours ?? onDisk.backgroundUpdateIntervalHours
   // This field does have a clear action ("restore automatic"). As with
   // regionAuto, omission preserves while an explicit undefined removes it.
   const githubProxy = Object.prototype.hasOwnProperty.call(state, 'githubProxy')
@@ -757,6 +1075,9 @@ export function writeMarketState(profileDir: string, state: MarketState): void {
   const broken = Object.prototype.hasOwnProperty.call(state, 'brokenPlugins')
     ? state.brokenPlugins
     : onDisk.brokenPlugins
+  // Only the stamp functions replace the map (an empty one, after the last
+  // uninstall, included); every other writer leaves what is on disk alone.
+  const installTimes = ownStamps ? state.installTimes : onDisk.installTimes
   const sidebarEntry = Object.prototype.hasOwnProperty.call(state, 'sidebarEntry')
     ? state.sidebarEntry
     : onDisk.sidebarEntry
@@ -773,8 +1094,11 @@ export function writeMarketState(profileDir: string, state: MarketState): void {
     groups: state.groups,
     groupOrder: state.groupOrder,
     ...(favorites.length > 0 ? { favorites } : {}),
+    ...(userCatalogs.length > 0 ? { userCatalogs } : {}),
     ...(blocked.length > 0 ? { blocked } : {}),
     ...(updateExempt.length > 0 ? { updateExempt } : {}),
+    ...(typeof backgroundUpdateChecks === 'boolean' ? { backgroundUpdateChecks } : {}),
+    ...(isUpdateCheckIntervalHours(backgroundUpdateIntervalHours) ? { backgroundUpdateIntervalHours } : {}),
     ...(Object.keys(notes).length > 0 ? { notes } : {}),
     // Omitted while unchosen, so "never picked" survives a round trip and
     // keeps deriving from the running build — but only when disk has not
@@ -790,13 +1114,16 @@ export function writeMarketState(profileDir: string, state: MarketState): void {
     // githubProxy above, and the one a repaired plugin needs: the entry
     // exists only while the declaration is still missing.
     ...(broken === undefined ? {} : { brokenPlugins: broken }),
+    // Omitted while empty, so a profile that never installed through the
+    // market keeps a state file with no such key at all.
+    ...(installTimes === undefined || Object.keys(installTimes).length === 0 ? {} : { installTimes }),
     // Written for both answers: on a host with no settings page this switch
     // is the market's only entry, so a deliberate OFF has to survive a reload
     // instead of being read back as "never chosen" (#846).
     ...(typeof sidebarEntry === 'boolean' ? { sidebarEntry } : {}),
     // Only the OFF is written; `true` means "the default", so re-enabling
     // clears the field rather than pinning today's default forever (#1015).
-    ...(settingsSection === false ? { settingsSection: false } : {}),
+    ...(typeof settingsSection === 'boolean' ? { settingsSection } : {}),
     ...(pluginsTab === false ? { pluginsTab: false } : {}),
     ...(state.region === undefined ? {} : { region: state.region }),
     ...(state.regionAuto === true ? { regionAuto: true } : {}),
@@ -828,9 +1155,155 @@ export function writeDisabledThemes(profileDir: string, disabled: Set<string>): 
   writeDisabled(profileDir, disabled)
 }
 
-/** Package names currently live through a market hot mount (patch or shim). */
+/**
+ * The market installed these packages just now (#1142): both stamps are this
+ * moment, because the first install is also the last change so far.
+ */
+export function recordInstalled(profileDir: string, names: readonly string[], at = new Date()): void {
+  const stamp = at.toISOString()
+  const state = readMarketState(profileDir)
+  const map: Record<string, InstallTimes> = { ...state.installTimes }
+  for (const name of names) {
+    if (name === '') continue
+    map[name] = { installedAt: stamp, updatedAt: stamp }
+  }
+  state.installTimes = trimInstallTimes(map)
+  writeState(profileDir, state, true)
+}
+
+/**
+ * An update of these packages landed: only the update stamp moves.
+ *
+ * A package with no entry keeps `installedAt` absent — the market never saw
+ * it installed, and "when I first noticed it" is a different fact. Writing it
+ * here would make the sort report a guessed install order as history.
+ */
+export function recordUpdated(profileDir: string, names: readonly string[], at = new Date()): void {
+  const stamp = at.toISOString()
+  const state = readMarketState(profileDir)
+  const map: Record<string, InstallTimes> = { ...state.installTimes }
+  for (const name of names) {
+    if (name === '') continue
+    map[name] = { ...map[name], updatedAt: stamp }
+  }
+  state.installTimes = trimInstallTimes(map)
+  writeState(profileDir, state, true)
+}
+
+/** The package is gone: its stamps must not outlive it. */
+export function forgetInstalled(profileDir: string, name: string): void {
+  const state = readMarketState(profileDir)
+  if (state.installTimes === undefined || state.installTimes[name] === undefined) return
+  const map = { ...state.installTimes }
+  delete map[name]
+  state.installTimes = trimInstallTimes(map)
+  writeState(profileDir, state, true)
+}
+
+/**
+ * The plugin is declared and loadable again, so the record of the failure
+ * that made the market drop its declaration is spent (#663, #1164, #1417).
+ *
+ * Reads fresh state from disk and passes `brokenPlugins` explicitly (even
+ * when `undefined`) so `writeMarketState` clears the last entry rather than
+ * preserving it from `onDisk`.
+ *
+ * @returns true when an entry for `name` existed and was removed.
+ */
+export function clearBrokenPluginState(profileDir: string, name: string): boolean {
+  const fresh = readMarketState(profileDir)
+  if (fresh.brokenPlugins?.[name] === undefined) return false
+  const next = { ...fresh.brokenPlugins }
+  delete next[name]
+  const brokenPlugins = Object.keys(next).length > 0 ? next : undefined
+  writeMarketState(profileDir, { ...fresh, brokenPlugins })
+  return true
+}
+
+/**
+ * Forget every hot mount. Called when the market's routes unload.
+ *
+ * The trees these tables point at hang off the market's own instance, so
+ * they go down with it. The tables do not: they are module state, and a
+ * module the host did not replace — its file did not change — is still
+ * loaded when the next instance starts (src/self-reload.ts). Left as they
+ * are, the new instance would believe a plugin is still mounted that its
+ * predecessor took down: its shim would never be mounted again, and
+ * "switch off" would dispose a handle that is already gone while the plugin,
+ * brought back by the host's own composition, kept running.
+ */
+export function resetHotState(): void {
+  hotHandles.clear()
+  hotTrees.clear()
+  hotTreeOf.clear()
+  shimNames.clear()
+}
+
+/** Package names whose hot-mount trees are still attached and can be removed. */
 export function listHotMounts(): string[] {
   return [...hotHandles.keys()]
+}
+
+function mountedFile(packageName: string, profileDir?: string): string | undefined {
+  const file = hotTreeOf.get(packageName)
+  if (file === undefined || profileDir === undefined) return file
+  return dirname(fileURLToPath(file)) === join(profileDir, HOT_DIR) ? file : undefined
+}
+
+/** Report a failed child only when it belongs to this package's hot-mount tree. */
+export function hotMountFailure(packageName: string, profileDir?: string): string | null {
+  const file = mountedFile(packageName, profileDir)
+  if (file === undefined) return null
+  const tree = hotTrees.get(file)
+  if (typeof tree?.entries !== 'function') return null
+  const failed: string[] = []
+  try {
+    for (const entry of tree.entries()) {
+      if (entry.fiber?.state === FAILED_FIBER_STATE && typeof entry.id === 'string') failed.push(entry.id)
+    }
+  } catch {
+    // Older loaders can have an unreadable activation state.
+    return null
+  }
+  if (failed.length === 0) return null
+  const components = failed.join(', ')
+  return `组件 ${components} 启动失败。请在诊断中查看原因。 / Components failed to start (${components}). Check Diagnostics for the error.`
+}
+
+/**
+ * Whether the loader still holds a live child for a hot mount this process
+ * made.
+ *
+ * The tables are the market's MEMORY of a mount; the tree's entries are what
+ * the composition actually has. A host replay that recomposes the profile can
+ * drop the market's include subtree, and the record then keeps claiming the
+ * package is live: `hot=true` on every later read, and an adopt check that
+ * believes it is already active (#1317). Asked on read, so the answer follows
+ * the composition instead of freezing the moment of mounting.
+ *
+ * An unreadable tree keeps the previous answer: a mount this process cannot
+ * inspect is not evidence that it went away.
+ */
+function hotMountStillLive(packageName: string, profileDir?: string): boolean {
+  const file = mountedFile(packageName, profileDir)
+  if (file === undefined) return false
+  const tree = hotTrees.get(file)
+  if (tree === undefined || typeof tree.entries !== 'function') return true
+  try {
+    for (const entry of tree.entries()) {
+      if (isLiveFiber(entry.fiber)) return true
+    }
+  } catch {
+    return true
+  }
+  // A tree with no live entry is a mount the loader no longer serves: either
+  // the entries are gone or every fiber is stopped/failed.
+  return false
+}
+
+/** Hot mounts the market can report as live. */
+export function listLiveHotMounts(): string[] {
+  return listHotMounts().filter(name => hotMountFailure(name) === null && hotMountStillLive(name))
 }
 
 let hotSequence = 0
@@ -860,11 +1333,104 @@ function raceActivationTimeout<T>(awaitable: T | Promise<T>): Promise<T> {
   })
 }
 
+/** Cap on host log lines attached to one hot mount (#1197). */
+const MOUNT_LOG_MAX = 5
+const MOUNT_LOG_LINE_MAX = 200
+
+/** Render one structured host record as a single log line. */
+function mountLogLine(message: HostLogMessage): string {
+  const parts: unknown[] = Array.isArray(message.args) ? message.args : [message.args]
+  const text = parts
+    .filter(part => part !== undefined && part !== null)
+    .map(part => {
+      if (typeof part === 'string') return part
+      // Align with `Logger.format`: an Error records its stack (or message as
+      // a fallback), never the empty object `JSON.stringify` yields. cordis'
+      // `_method` hands the raw `args: [Error]` to exporters without
+      // formatting, so this is what keeps `the host logged this while
+      // mounting — name: Error: ...` readable in the exportable log.
+      if (part instanceof Error) return part.stack || part.message
+      try {
+        return JSON.stringify(part) ?? String(part)
+      } catch {
+        return String(part)
+      }
+    })
+    .join(' ')
+  const name = typeof message.name === 'string' && message.name !== '' ? `${message.name}: ` : ''
+  return `${name}${text}`.slice(0, MOUNT_LOG_LINE_MAX)
+}
+
+/**
+ * Collect the host's warn/error records for the duration of one hot mount.
+ *
+ * `Fiber#await()` resolves normally when an entry is still waiting on a
+ * service that never arrives (#1197): the mount reports live, and the only
+ * trace of the problem is whatever the host logged while composing it.
+ * Recording those lines next to the `live` event keeps that trace in the
+ * exportable log without changing the verdict — the mount really did finish,
+ * and "this entry was the one that complained" is not something the market can
+ * prove yet.
+ *
+ * Attribution stays open on purpose: the exporter is process-wide, so these
+ * lines read as "logged while mounting", not as this entry's own records.
+ * Filtering on a name prefix would bake in a naming contract the host has not
+ * promised.
+ *
+ * @param ctx - host context; the sink is skipped when there is no `exporter`.
+ * @returns the collected lines plus a disposer that is safe to call twice.
+ */
+function watchMountLog(ctx: HotContext): { finish(): string[]; stop(): void } {
+  const logger = ctx.logger
+  const register = logger?.exporter
+  if (logger === undefined || typeof register !== 'function') return { finish: () => [], stop: () => {} }
+  const lines: string[] = []
+  let disposable: unknown
+  try {
+    disposable = register.call(logger, {
+      // Ask for every level and filter below: the sink exists to catch
+      // warnings, and the service's own default threshold (`1`) drops them
+      // before `export` is ever called.
+      levels: { default: 3 },
+      export(message: HostLogMessage) {
+        if (lines.length >= MOUNT_LOG_MAX) return
+        if (message?.type !== 'warn' && message?.type !== 'error') return
+        lines.push(mountLogLine(message))
+      },
+    } satisfies HostLogSink)
+  } catch {
+    // A host whose exporter rejects this sink shape is not a mount failure.
+    return { finish: () => [], stop: () => {} }
+  }
+  let stopped = false
+  const stop = (): void => {
+    if (stopped) return
+    stopped = true
+    try {
+      if (typeof disposable === 'function') void (disposable as () => unknown)()
+      else if (disposable !== null && typeof disposable === 'object' && 'dispose' in disposable) {
+        void (disposable as { dispose(): unknown }).dispose()
+      }
+    } catch {
+      // The mount result matters more than the sink teardown.
+    }
+  }
+  return {
+    finish: () => {
+      stop()
+      return lines.slice()
+    },
+    stop,
+  }
+}
+
 /** Outcome of one hot-mount attempt; `reason` explains non-`ok` results. */
 export interface HotMountResult {
   ok: boolean
   /** Bilingual reason shown to the user instead of a bare restart banner. */
   reason: string | null
+  /** The tree is still attached so its running components can continue. */
+  retained?: true
   /**
    * Set when nothing was attempted because this package can only come up on a
    * start — its patch holds more than plain inserts. That is a verdict about
@@ -872,6 +1438,10 @@ export interface HotMountResult {
    * written, where a crash must not be persisted (#575, #1010).
    */
   deferred?: true
+}
+
+function mountResult(failure: string | null): HotMountResult {
+  return failure === null ? { ok: true, reason: null } : { ok: false, reason: failure, retained: true }
 }
 
 /**
@@ -888,7 +1458,25 @@ export async function hotUnmount(packageName: string): Promise<boolean> {
   // state instead of reusing a handle already being disposed.
   hotHandles.delete(packageName)
   shimNames.delete(packageName)
-  const disposal = Promise.resolve().then(() => handle.dispose())
+  const treeKey = hotTreeOf.get(packageName)
+  hotTreeOf.delete(packageName)
+  const tree = treeKey === undefined ? undefined : hotTrees.get(treeKey)
+  if (treeKey !== undefined) hotTrees.delete(treeKey)
+  const disposal = Promise.resolve().then(async () => {
+    // Switch the tree's entries off BEFORE disposing the tree (#1188).
+    // Disposing the tree stops the plugins but leaves each entry still holding
+    // its fiber, and the host's client-module registry keeps serving a package
+    // to the page for as long as an entry names a live fiber: the browser half
+    // of a plugin switched off here stayed on screen, across reloads, until
+    // the host restarted. Updating the entry itself is the path the host's own
+    // entries take when they are switched off, and the registry follows it.
+    if (tree !== undefined) {
+      for (const entry of [...tree.entries()]) {
+        try { await entry.update({ disabled: true }, false, true) } catch { /* the dispose below still stops it */ }
+      }
+    }
+    await handle.dispose()
+  })
   // Same ceiling as mounting, and the same reason (#582, measured class of
   // report): a plugin whose teardown waits for something that never arrives
   // used to hold the toggle route open forever, and every later operation
@@ -931,12 +1519,17 @@ export async function hotUnmount(packageName: string): Promise<boolean> {
  * @param ctx - market host context; the subtree unwinds with the market's fiber.
  * @param profileDir - profile the package was installed into.
  * @param packageName - installed package to activate.
+ * @param keepOff - component ids the user's profile keeps disabled.
  * @returns whether the plugin is live without a restart, plus the reason
  * when it is not (P0-2: the UI must distinguish "restart will fix it" from
  * "this package can never hot-mount").
  */
-export async function hotMount(ctx: HotContext, profileDir: string, packageName: string): Promise<HotMountResult> {
+export async function hotMount(
+  ctx: HotContext, profileDir: string, packageName: string, keepOff?: ReadonlySet<string>,
+): Promise<HotMountResult> {
   try {
+    const previousFailure = hotMountFailure(packageName, profileDir)
+    if (previousFailure !== null) return mountResult(previousFailure)
     const HotTree = await loadHotTreeClass()
     if (HotTree === null) {
       return {
@@ -971,17 +1564,23 @@ export async function hotMount(ctx: HotContext, profileDir: string, packageName:
         break
       }
     }
-    let rows: HotRow[] | null
+    let rows: HotRow[]
+    let clientOnly = false
     if (texts !== null && texts.length > 0) {
       const scan = scanPatch(texts.join('\n'))
       if (scan.blocker !== null) {
         return {
           ok: false,
           deferred: true,
-          reason: patchBlockerReason(scan.blocker, scan.key),
+          reason: patchBlockerReason(scan.blocker, scan.key, scan.off),
         }
       }
-      rows = scan.rows
+      rows = keepOff === undefined ? scan.rows : scan.rows.filter(row => !keepOff.has(row.id))
+      if (rows.length === 0) {
+        // Every row this package inserts is in the user's keep-off set, so the
+        // rows really are off — that sentence needs no value from the scan.
+        return { ok: false, deferred: true, reason: patchBlockerReason('disabled', 'disabled', true) }
+      }
     } else if (declared.length > 0) {
       // The declaration is VOID — one of its files cannot be read. The host
       // throws on a missing overlay file and skips the ENTIRE bundle, so no
@@ -1002,27 +1601,48 @@ export async function hotMount(ctx: HotContext, profileDir: string, packageName:
           reason: '该包无 bundle patch 且未声明 dsh.client,没有可热挂载的内容 / no bundle patch and no dsh.client surface — nothing to hot-mount',
         }
       }
-      shimNames.add(packageName)
+      clientOnly = true
       rows = [{ id: `client-${packageName.replace(/[^A-Za-z0-9_.-]/g, '-')}`, name: packageName }]
     }
+    // Recheck the patch even when a tree is already live, but retain its
+    // handle. Registering another include here would orphan the original.
+    if (mountedFile(packageName, profileDir) !== undefined) {
+      if (hotMountStillLive(packageName, profileDir)) return mountResult(hotMountFailure(packageName, profileDir))
+      // The record outlived the entries it describes (a host replay dropped
+      // the include subtree). That is not "already mounted": tear the dead
+      // tree down so the mount below installs a real one, instead of leaving
+      // `hot=true` on a package nothing in the composition serves (#1317).
+      await hotUnmount(packageName)
+    }
+    if (clientOnly) shimNames.add(packageName)
     const dir = join(profileDir, HOT_DIR)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     hotSequence += 1
     const file = join(dir, `hot-${String(hotSequence)}.yml`)
-    // Rows carry ABSOLUTE file:// entry URLs, resolved against this profile:
-    // the loader's own parent-walk (from the host closure) can never reach
-    // `profileDir/node_modules`, so bare names in the file would fail to
-    // import on closure-hosted loaders. The file remains a faithful record —
-    // `cleanHotDir` wipes it on every boot and the bundle layer owns
-    // persistence, so nothing reads these files back.
+    // Keep the package identity on loader entries: the host's client-module
+    // registry uses it to find package.json and the browser bundle. Only the
+    // import resolves against this profile, so closure-hosted loaders still
+    // receive an absolute module URL without making it the plugin's name.
     const yml = rows
-      .map(row => `- id: '${yamlSingleQuoted(`mkt-${row.id}`)}'\n  name: '${yamlSingleQuoted(resolveProfileEntry(profileDir, row.name))}'\n`)
+      .map(row => `- id: '${yamlSingleQuoted(`mkt-${row.id}`)}'\n  name: '${yamlSingleQuoted(row.name)}'\n`)
       .join('')
     writeFileSync(file, yml)
-    const handle = ctx.plugin(HotTree, { path: pathToFileURL(file).href })
+    const mountLog = watchMountLog(ctx)
+    let handle: PluginHandle
+    try {
+      handle = ctx.plugin(HotTree, { path: pathToFileURL(file).href })
+    } catch (error) {
+      // `ctx.plugin()` bails out before creating anything when the fiber is no
+      // longer active (a mount issued during teardown) or the plugin is
+      // rejected. The sink is already registered by then, so release it here:
+      // the outer catch reports the failure, it does not clean this up.
+      mountLog.stop()
+      throw error
+    }
     try {
       await raceActivationTimeout(handle.await())
     } catch (error) {
+      mountLog.stop()
       // A failed or wedged mount must leave NOTHING behind: the disposed
       // subtree stops retrying the import, and the input file is removed so
       // it cannot be re-imported by a later boot or replay (a leftover file
@@ -1030,6 +1650,7 @@ export async function hotMount(ctx: HotContext, profileDir: string, packageName:
       // produced unbounded error-log growth on a closure-hosted loader).
       try { Promise.resolve(handle.dispose()).catch(() => {}) } catch { /* best effort */ }
       try { rmSync(file, { force: true }) } catch { /* best effort */ }
+      hotTrees.delete(pathToFileURL(file).href)
       if (error instanceof ActivationTimeout) {
         // A wedged activation would otherwise hold this request open forever:
         // the route's `finally { installing = false }` never runs, so every
@@ -1040,9 +1661,24 @@ export async function hotMount(ctx: HotContext, profileDir: string, packageName:
       throw error
     }
     hotHandles.set(packageName, handle)
-    ctx.logger?.info?.(`[dsh-market] hot-mounted ${packageName}`)
-    logEvent('info', 'hot-mount', `${packageName}: live${shimNames.has(packageName) ? ' (client-only shim)' : ''}`)
-    return { ok: true, reason: null }
+    hotTreeOf.set(packageName, pathToFileURL(file).href)
+    const failure = hotMountFailure(packageName, profileDir)
+    const lines = mountLog.finish()
+    if (failure === null) {
+      ctx.logger?.info?.(`[dsh-market] hot-mounted ${packageName}`)
+      logEvent('info', 'hot-mount', `${packageName}: live${shimNames.has(packageName) ? ' (client-only shim)' : ''}`)
+    } else {
+      ctx.logger?.warn(`[dsh-market] ${packageName}: ${failure}`)
+      logEvent('warn', 'hot-mount', `${packageName}: ${failure}`)
+    }
+    // A mount that resolves while an entry is still waiting on a service is
+    // "live" by the host's own verdict, so the verdict stands — but the lines
+    // the host logged meanwhile are the only record of why the entry never
+    // started serving (#1197).
+    for (const line of lines) {
+      logEvent('warn', 'hot-mount', `${packageName}: the host logged this while mounting — ${line}`)
+    }
+    return mountResult(failure)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     ctx.logger?.warn(`[dsh-market] hot mount of ${packageName} failed, restart required: ${message}`)
@@ -1058,7 +1694,12 @@ export async function hotMount(ctx: HotContext, profileDir: string, packageName:
  * in every boot — this is what makes them behave like normal plugins.
  * @returns names that were mounted.
  */
-export async function mountClientOnlyDeps(ctx: HotContext, profileDir: string): Promise<string[]> {
+export async function mountClientOnlyDeps(
+  ctx: HotContext,
+  profileDir: string,
+  /** The host's install directory; `undefined` finds it, `null` means "do not look". */
+  hostDirectory?: string | null,
+): Promise<string[]> {
   let deps: string[]
   let bundles: string[]
   try {
@@ -1074,7 +1715,7 @@ export async function mountClientOnlyDeps(ctx: HotContext, profileDir: string): 
   }
   const disabled = readDisabled(profileDir)
   const userManaged = readUserPatchControls(profileDir)
-  const hostProvided = bundleLayerTargets(profileDir, bundles)
+  const hostProvided = bundleLayerTargets(profileDir, bundles, hostDirectory)
   const mounted: string[] = []
   for (const name of deps) {
     if (hotHandles.has(name) || disabled.has(name)) continue
@@ -1115,13 +1756,119 @@ export async function mountClientOnlyDeps(ctx: HotContext, profileDir: string): 
  * today's behaviour (shim, possibly duplicated) rather than silently dropping
  * a client bundle that the bundle layer never mounts.
  */
-export function bundleLayerTargets(profileDir: string, bundles: Iterable<string>): Set<string> {
-  const targets = new Set<string>()
+export function bundleLayerTargets(
+  profileDir: string,
+  bundles: Iterable<string>,
+  hostDirectory?: string | null,
+): Set<string> {
+  return new Set(bundleLayerTargetOwners(profileDir, bundles, hostDirectory).keys())
+}
+
+/**
+ * The same answer with the NAME OF THE BUNDLE that mounts each package.
+ *
+ * The installed list needs the owner, not just the verdict: pnpm's
+ * auto-install-peers writes a plugin's host peers into the profile as
+ * dependencies (every plugin with a `@deepseek-ai/dsh-client-*` peer does
+ * this), and the bundles the host ships mount those very packages under row
+ * ids of their own (#1367). Such a package is provided by the bundle layer,
+ * not installed by the user, so the market must not offer it a card with
+ * 停用/卸载 — the profile does not decide whether it loads.
+ *
+ * First bundle wins for a shared target: the market only needs one honest
+ * answer to "who provides this", and the boot mounts the first layer that
+ * names it.
+ */
+export function bundleLayerTargetOwners(
+  profileDir: string,
+  bundles: Iterable<string>,
+  hostDirectory?: string | null,
+): Map<string, string> {
+  const owners = new Map<string, string>()
+  // Looked up lazily: a profile with no bundle the host provides never pays.
+  let host: string | null | undefined = hostDirectory
   for (const bundle of bundles) {
-    const dir = join(profileDir, 'node_modules', ...bundle.split('/'))
-    for (const name of bundlePatchTargets(dir)) targets.add(name)
+    if (host === undefined) host = findDshInstallDir()
+    for (const name of bundlePatchTargets(bundleDirectory(profileDir, host, bundle))) {
+      if (!owners.has(name)) owners.set(name, bundle)
+    }
   }
-  return targets
+  return owners
+}
+
+/**
+ * The packages a bundle DECLARES as its own dependency or peer, mapped to
+ * that bundle.
+ *
+ * The sibling of `bundleLayerTargetOwners`, for the packages a bundle patch
+ * never names: `@deepseek-ai/dsh-client-ui-dockkit` is a plain dependency of
+ * `@deepseek-ai/dsh-web-app`, so no row mounts it and the owner map misses
+ * it — the installed list then keeps a card that reads "installed, not
+ * active" for a library the host needs (#1367). Ownership, not scope, is the
+ * criterion either way: only the in-box bundles are ever passed here, so a
+ * community plugin's own dependencies stay the user's business.
+ *
+ * First bundle wins, same as by-name ownership.
+ */
+export function bundleDeclaredDependencyOwners(
+  profileDir: string,
+  bundles: Iterable<string>,
+  hostDirectory?: string | null,
+): Map<string, string> {
+  const owners = new Map<string, string>()
+  // Looked up lazily: a profile with no bundle the host provides never pays.
+  let host: string | null | undefined = hostDirectory
+  for (const bundle of bundles) {
+    if (host === undefined) host = findDshInstallDir()
+    let manifest: {
+      dependencies?: unknown
+      optionalDependencies?: unknown
+      peerDependencies?: unknown
+    }
+    try {
+      manifest = JSON.parse(
+        readFileSync(join(bundleDirectory(profileDir, host, bundle), 'package.json'), 'utf8'),
+      ) as typeof manifest
+    } catch {
+      // Unreadable bundle: contributes nothing, which keeps the card rather
+      // than hiding a package on a guess.
+      continue
+    }
+    for (const field of [manifest.dependencies, manifest.optionalDependencies, manifest.peerDependencies]) {
+      if (typeof field !== 'object' || field === null) continue
+      for (const name of Object.keys(field as Record<string, unknown>)) {
+        if (name === bundle || owners.has(name)) continue
+        owners.set(name, bundle)
+      }
+    }
+  }
+  return owners
+}
+
+/**
+ * Where the boot reads one bundle from (#1137).
+ *
+ * The official bundles — `@deepseek-ai/dsh-web-app` and its siblings — ship
+ * inside the dsh installation, not in the profile: a plain `dsh web` profile's
+ * `node_modules/@deepseek-ai/` holds only the few packages linked into it. The
+ * boot (dsh-app-boot's resolveBundleDir) probes Node's search paths from the
+ * installation first and the profile second, and so does this; looking only
+ * in the profile made every in-box bundle read as empty, which is the one kind
+ * of bundle whose rows mount other in-box packages.
+ *
+ * A host that cannot be read from here (null, or an archive plain Node cannot
+ * open) leaves the profile path, which is what this always did.
+ */
+function bundleDirectory(profileDir: string, host: string | null, bundle: string): string {
+  if (host !== null) {
+    try {
+      for (const searchPath of createRequire(join(host, 'package.json')).resolve.paths(bundle) ?? []) {
+        const candidate = join(searchPath, bundle)
+        if (existsSync(join(candidate, 'package.json'))) return candidate
+      }
+    } catch { /* an unreadable anchor says nothing: fall back to the profile */ }
+  }
+  return join(profileDir, 'node_modules', ...bundle.split('/'))
 }
 
 /**

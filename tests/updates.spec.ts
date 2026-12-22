@@ -12,7 +12,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { checkUpdates, compareVersions, fetchNpmLatest, isUpgrade, readVersionMaturity, resolveDesktopMatureUpdate } from '../src/updates.ts'
+import { checkUpdates, compatibleUpdateInHistory, compareVersions, fetchNpmLatest, invalidateUpdates, isUpgrade, readVersionMaturity, resolveDesktopMatureUpdate } from '../src/updates.ts'
+import { setNpmrcHome, setNpmrcProfileDir } from '../src/npmrc.ts'
 
 describe('compareVersions', () => {
   it('orders by major, minor, then patch', () => {
@@ -556,11 +557,18 @@ describe('checkUpdates — github pins', () => {
     expect(result.themer).toMatchObject({ current: OLD, latest: HEAD, updateAvailable: true })
   })
 
-  it('claims no update when the pin is unknown — an unknown is not a difference', async () => {
-    // No lockfile entry: `current` is null. Reporting an update here would
-    // offer a reinstall the user cannot evaluate.
+  it('claims no update and marks checkFailed when neither version nor pin can be compared (#1396)', async () => {
+    // No lockfile entry (`current` is null) and no readable remote version
+    // (`byVersion` is null): reporting an update would offer an unverifiable
+    // reinstall, while omitting `checkFailed` would falsely render "Up to date".
     const result = await checkUpdates('web', true, profileWith('github:owner/themer', null))
-    expect(result.themer).toMatchObject({ current: null, latest: HEAD, updateAvailable: false })
+    expect(result.themer).toMatchObject({
+      current: null,
+      latest: HEAD,
+      updateAvailable: false,
+      checkFailed: true,
+      checkError: 'unavailable',
+    })
   })
 
   it('claims no update when the API answers without a usable sha', async () => {
@@ -573,6 +581,45 @@ describe('checkUpdates — github pins', () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ sha: 12345 }) })))
     expect(await checkUpdates('web', true, profileWith('github:owner/themer', OLD)))
       .toMatchObject({ themer: { latest: null, updateAvailable: false } })
+  })
+
+  it("reads a monorepo subpackage's own commit, not the sibling pnpm lists last (#1296)", async () => {
+    // Two `#path:` subpackages of one repository: plug-a already updated to
+    // HEAD, plug-b still on the older commit. pnpm writes each as the host's
+    // archive, and the repository-level map keeps one slot per repository —
+    // plug-b's, the entry listed last.
+    const dir = join(mkdtempSync(join(tmpdir(), 'dshm-upd-')), 'profiles', 'web')
+    const deps = { 'plug-a': 'github:owner/mono#path:/packages/plug-a', 'plug-b': 'github:owner/mono#path:/packages/plug-b' }
+    for (const name of Object.keys(deps)) {
+      mkdirSync(join(dir, 'node_modules', name), { recursive: true })
+      writeFileSync(join(dir, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } } }))
+    }
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: deps }))
+    writeFileSync(join(dir, 'pnpm-lock.yaml'), [
+      'lockfileVersion: 9',
+      `  resolution: {gitHosted: true, integrity: sha512-aaa, path: /packages/plug-a, tarball: https://codeload.github.com/owner/mono/tar.gz/${HEAD}}`,
+      `  resolution: {gitHosted: true, integrity: sha512-bbb, path: /packages/plug-b, tarball: https://codeload.github.com/owner/mono/tar.gz/${OLD}}`,
+      '',
+    ].join('\n'))
+
+    const result = await checkUpdates('web', true, dir)
+    expect(result['plug-a']).toMatchObject({ kind: 'github', current: HEAD, latest: HEAD, updateAvailable: false })
+    expect(result['plug-b']).toMatchObject({ kind: 'github', current: OLD, latest: HEAD, updateAvailable: true })
+
+    // With the subpackage's version readable the version decides, and the
+    // commits only name unreleased work: plug-a, already at HEAD, has none.
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ version: '1.0.0' }),
+      text: async () => String(url).includes('info/refs')
+        ? `001e# service=git-upload-pack\n00000155${HEAD} HEAD\0multi_ack symref=HEAD:refs/heads/main\n`
+        : '',
+    })))
+    const byVersion = await checkUpdates('web', true, dir)
+    expect(byVersion['plug-a']).toMatchObject({ current: HEAD, updateAvailable: false })
+    expect(byVersion['plug-a']?.unreleasedCommit).toBeUndefined()
+    expect(byVersion['plug-b']).toMatchObject({ current: OLD, updateAvailable: false, unreleasedCommit: HEAD })
   })
 
   it('treats a bare owner/repo spec as npm, not as a github pin', async () => {
@@ -1009,6 +1056,225 @@ describe('checkUpdates — the channel is part of the cache key', () => {
   })
 })
 
+describe('checkUpdates — failed npm lookups (#1200)', () => {
+  let dir: string
+  const json = (version: string) => Response.json({ version })
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'dshm-upd-retry-'))
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: { widget: '1.0.0', sibling: '1.0.0' } }))
+    for (const name of ['widget', 'sibling']) {
+      const packageDir = join(dir, 'node_modules', name)
+      mkdirSync(packageDir, { recursive: true })
+      writeFileSync(join(packageDir, 'package.json'), JSON.stringify({ name, version: '1.0.0', dsh: {} }))
+    }
+  })
+
+  afterEach(() => {
+    invalidateUpdates()
+    vi.unstubAllGlobals()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it.each([
+    ['HTTP 503', () => new Response('service unavailable', { status: 503 })],
+    ['invalid metadata', () => json('not-a-version')],
+  ])('distinguishes a failed row (%s) and checks again after the registry recovers', async (_failure, makeFailure) => {
+    let impaired = false
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => impaired && url.endsWith('/widget/latest')
+      ? makeFailure()
+      : json('2.0.0')))
+
+    const initial = await checkUpdates('web', false, dir)
+    expect(initial.widget).toMatchObject({ latest: '2.0.0', updateAvailable: true })
+    impaired = true
+    const failed = await checkUpdates('web', true, dir)
+    expect(failed.widget).toMatchObject({ version: '1.0.0', updateAvailable: false, checkFailed: true, checkError: 'unavailable' })
+    expect(failed.sibling).toMatchObject({ latest: '2.0.0', updateAvailable: true })
+    expect(failed.sibling?.checkFailed).toBeUndefined()
+
+    // An ordinary refresh must look again without waiting out either the
+    // normal TTL or a forced refresh, even if that prior cache was fresh.
+    impaired = false
+    const recovered = await checkUpdates('web', false, dir)
+    expect(recovered.widget).toMatchObject({ latest: '2.0.0', updateAvailable: true })
+    expect(recovered.widget?.checkFailed).toBeUndefined()
+    expect(recovered.widget?.checkError).toBeUndefined()
+  })
+
+  it('does not treat an npm 404 as a failed check', async () => {
+    const fetchLatest = vi.fn(async () => new Response(null, { status: 404 }))
+    vi.stubGlobal('fetch', fetchLatest)
+    const checked = await checkUpdates('web', false, dir)
+    expect(checked.widget).toMatchObject({ latest: null, updateAvailable: false })
+    expect(checked.widget?.checkFailed).toBeUndefined()
+    expect(checked.widget?.checkError).toBeUndefined()
+    await checkUpdates('web', false, dir)
+    expect(fetchLatest).toHaveBeenCalledTimes(2)
+  })
+
+  it('falls back to the packument when the registry has no /latest endpoint (#1346)', async () => {
+    const asked: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      asked.push(url)
+      // GitHub Packages answers 405 for the dist-tag and version shortcuts.
+      if (url.endsWith('/latest')) return new Response('method not allowed', { status: 405 })
+      return Response.json({
+        name: 'widget',
+        'dist-tags': { latest: '2.0.0' },
+        versions: { '2.0.0': { name: 'widget', version: '2.0.0', dsh: {} } },
+      })
+    }))
+
+    const checked = await checkUpdates('web', false, dir)
+    expect(checked.widget).toMatchObject({ latest: '2.0.0', updateAvailable: true })
+    expect(checked.widget?.checkFailed).toBeUndefined()
+    // The shortcut is still tried first; the packument is only read after it fails.
+    expect(asked.filter(url => url.includes('/widget'))).toHaveLength(2)
+  })
+
+  it.each([
+    ['a 401', () => new Response('unauthorized', { status: 401 })],
+    ['a 403', () => new Response('forbidden', { status: 403 })],
+    ['a 503', () => new Response('service unavailable', { status: 503 })],
+    ['a network failure', (): Response => { throw new Error('fetch failed') }],
+    ['a timeout', (): Response => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError') }],
+  ])('does not read the packument after %s on /latest', async (_failure, fail: () => Response) => {
+    const asked: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      asked.push(url)
+      if (url.includes('/widget')) return fail()
+      return json('2.0.0')
+    }))
+    const checked = await checkUpdates('web', true, dir)
+    expect(checked.widget).toMatchObject({ latest: null, updateAvailable: false, checkFailed: true, checkError: 'unavailable' })
+    expect(asked.filter(url => url.includes('/widget'))).toHaveLength(1)
+  })
+
+  it('reports the row uncheckable when the fallback packument read fails too', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/widget/latest')) return new Response('method not allowed', { status: 405 })
+      if (url.includes('/widget')) return new Response('service unavailable', { status: 503 })
+      return json('2.0.0')
+    }))
+    const checked = await checkUpdates('web', true, dir)
+    expect(checked.widget).toMatchObject({ latest: null, updateAvailable: false, checkFailed: true, checkError: 'unavailable' })
+  })
+
+  it.each([
+    ['null', null],
+    ['an array', []],
+    ['an error body', { error: 'unavailable' }],
+    ['null dist-tags', { 'dist-tags': null }],
+    ['a non-string latest', { 'dist-tags': { latest: 123 } }],
+  ])('treats a malformed packument (%s) as a failed check, not as unpublished', async (_shape, body: unknown) => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/widget/latest')) return new Response('method not allowed', { status: 405 })
+      if (url.includes('/widget')) return Response.json(body)
+      return json('2.0.0')
+    }))
+    const checked = await checkUpdates('web', true, dir)
+    expect(checked.widget).toMatchObject({ latest: null, updateAvailable: false, checkFailed: true, checkError: 'unavailable' })
+  })
+
+  it('keeps a packument without a latest tag as "not published"', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/widget/latest')) return new Response('method not allowed', { status: 405 })
+      if (url.includes('/widget')) return Response.json({ name: 'widget', 'dist-tags': {}, versions: {} })
+      return json('2.0.0')
+    }))
+    const checked = await checkUpdates('web', true, dir)
+    expect(checked.widget).toMatchObject({ latest: null, updateAvailable: false })
+    expect(checked.widget?.checkFailed).toBeUndefined()
+  })
+
+  it('keeps the tagged release manifest so the host guard can judge it (#1346)', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/widget/latest')) return new Response('method not allowed', { status: 405 })
+      if (url.includes('/widget')) return Response.json({
+        name: 'widget',
+        'dist-tags': { latest: '2.0.0' },
+        versions: { '2.0.0': { name: 'widget', version: '2.0.0', engines: { dsh: '>=99.0.0' } } },
+      })
+      return json('2.0.0')
+    }))
+    const checked = await checkUpdates('web', true, dir, new Map(), new Map(), new Map(), {
+      hostCompatibility: { version: '0.2.2-rc.5', packages: new Set<string>(), lookupVersion: async () => null },
+    })
+    expect(checked.widget).toMatchObject({
+      latest: '2.0.0',
+      updateAvailable: false,
+      hostUpdateBlocked: { version: '2.0.0', requirement: '>=99.0.0', hostVersion: '0.2.2-rc.5' },
+    })
+  })
+
+  it.each([
+    ['the tagged version is absent', { name: 'widget', 'dist-tags': { latest: '2.0.0' }, versions: { '1.0.0': { name: 'widget', version: '1.0.0' } } }],
+    ['the tagged manifest is another version', { name: 'widget', 'dist-tags': { latest: '2.0.0' }, versions: { '2.0.0': { name: 'widget', version: '1.9.9', engines: { dsh: '>=99.0.0' } } } }],
+  ])('keeps the dist-tag without a matching manifest when %s', async (_case, packument: Record<string, unknown>) => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/widget/latest')) return new Response('method not allowed', { status: 405 })
+      if (url.includes('/widget')) return Response.json(packument)
+      return json('2.0.0')
+    }))
+    const checked = await checkUpdates('web', true, dir, new Map(), new Map(), new Map(), {
+      hostCompatibility: { version: '0.2.2-rc.5', packages: new Set<string>(), lookupVersion: async () => null },
+    })
+    expect(checked.widget).toMatchObject({ latest: '2.0.0', updateAvailable: true })
+    expect(checked.widget?.hostUpdateBlocked).toBeUndefined()
+  })
+
+  it('reports an unavailable mature-release check to both consumers and retries without caching it', async () => {
+    writeFileSync(join(dir, 'pnpm-workspace.yaml'), 'minimumReleaseAge: 1440\n')
+    const fetchLatest = vi.fn(async (url: string) => url.endsWith('/latest')
+      ? json('2.0.0') : new Response(null, { status: 503 }))
+    vi.stubGlobal('fetch', fetchLatest)
+    const failed = await checkUpdates('web', false, dir, new Map(), new Map(), new Map(), { holdYoungReleases: true })
+    expect(failed.widget).toMatchObject({ latest: '2.0.0', updateAvailable: false, checkFailed: true, checkError: 'unavailable' })
+
+    fetchLatest.mockImplementation(async (url: string) => url.endsWith('/latest') ? json('2.0.0')
+      : Response.json({ 'dist-tags': { latest: '2.0.0' }, versions: { '1.0.0': {}, '2.0.0': {} },
+        time: { '1.0.0': '2026-01-01T00:00:00.000Z', '2.0.0': '2026-01-02T00:00:00.000Z' } }))
+    const recovered = await checkUpdates('web', false, dir, new Map(), new Map(), new Map(), { holdYoungReleases: true })
+    expect(recovered.widget).toMatchObject({ latest: '2.0.0', eligibleVersion: '2.0.0', updateAvailable: true })
+    expect(recovered.widget?.checkFailed).toBeUndefined()
+    expect(recovered.widget?.checkError).toBeUndefined()
+  })
+
+  it('keeps a newer successful cache entry when an earlier check fails late', async () => {
+    let releaseFirst!: (response: Response) => void
+    const firstLookup = new Promise<Response>(resolve => { releaseFirst = resolve })
+    const fetchLatest = vi.fn(async (url: string) => url.endsWith('/widget/latest') ? firstLookup : json('2.0.0'))
+    vi.stubGlobal('fetch', fetchLatest)
+    const earlier = checkUpdates('web', true, dir)
+    fetchLatest.mockImplementation(async () => json('2.0.0'))
+    const later = await checkUpdates('web', true, dir)
+    expect(later.widget?.updateAvailable).toBe(true)
+    releaseFirst(new Response(null, { status: 503 }))
+    await earlier
+
+    fetchLatest.mockClear()
+    const cached = await checkUpdates('web', false, dir)
+    expect(cached.widget).toMatchObject({ latest: '2.0.0', updateAvailable: true })
+    expect(fetchLatest).not.toHaveBeenCalled()
+  })
+
+  it('does not refill the cache with checks started before invalidation', async () => {
+    let finish!: (response: Response) => void
+    const beforeInvalidation = new Promise<Response>(resolve => { finish = resolve })
+    const fetchLatest = vi.fn(async () => beforeInvalidation)
+    vi.stubGlobal('fetch', fetchLatest)
+    const previous = checkUpdates('web', false, dir)
+    invalidateUpdates()
+    finish(json('2.0.0'))
+    await previous
+
+    fetchLatest.mockImplementation(async () => json('1.0.0'))
+    const after = await checkUpdates('web', false, dir)
+    expect(after.widget).toMatchObject({ latest: '1.0.0', updateAvailable: false })
+  })
+})
+
 describe('updateAvailable means NEWER, and only that', () => {
   const bed = (installedVersion: string, tags: Record<string, string>) => {
     const dir = join(mkdtempSync(join(tmpdir(), 'dshm-dir-')), 'profiles', 'web')
@@ -1413,6 +1679,66 @@ describe('fetchNpmLatest — packument fallback (#932)', () => {
     await expect(fetchNpmLatest('dsh-plugin-compat-check')).resolves.toBe('0.1.3')
     expect(calls).toHaveLength(1)
   })
+
+  it('still reads the packument after a 5xx, unlike the batch update check', async () => {
+    // #932's install lookup is one call, so paying one more read is the
+    // cheaper trade there; checkUpdates is a per-package loop and keeps the
+    // narrow table (#1346).
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).endsWith('/dsh-plugin-compat-check/latest')
+      ? new Response('unavailable', { status: 503 })
+      : new Response(JSON.stringify({ 'dist-tags': { latest: '0.1.3' } }), { status: 200 })))
+    await expect(fetchNpmLatest('dsh-plugin-compat-check')).resolves.toBe('0.1.3')
+  })
+})
+
+describe('checkUpdates — private registry without /latest (#1346)', () => {
+  let root: string
+  let dir: string
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'dshm-upd-private-'))
+    dir = join(root, 'profile')
+    mkdirSync(join(dir, 'node_modules', '@acme', 'private-plugin'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: { '@acme/private-plugin': '1.0.0' } }))
+    writeFileSync(join(dir, 'node_modules', '@acme', 'private-plugin', 'package.json'),
+      JSON.stringify({ name: '@acme/private-plugin', version: '1.0.0', dsh: {} }))
+    writeFileSync(join(dir, '.npmrc'), '@acme:registry=https://npm.acme.internal/\n//npm.acme.internal/:_authToken=tok-xyz\n')
+    mkdirSync(join(root, 'home'))
+    setNpmrcHome(join(root, 'home'))
+    setNpmrcProfileDir(dir)
+    vi.stubEnv('npm_config_userconfig', '')
+    vi.stubEnv('NPM_CONFIG_USERCONFIG', '')
+  })
+
+  afterEach(() => {
+    setNpmrcHome(null)
+    setNpmrcProfileDir(null)
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+    invalidateUpdates()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it('reads a scoped private package through the packument, with its .npmrc credential', async () => {
+    const calls: { url: string; authorization: string | undefined }[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, authorization: (init?.headers as Record<string, string> | undefined)?.authorization })
+      if (url.endsWith('/latest')) return new Response('method not allowed', { status: 405 })
+      return Response.json({
+        name: '@acme/private-plugin',
+        'dist-tags': { latest: '2.0.0' },
+        versions: { '2.0.0': { name: '@acme/private-plugin', version: '2.0.0', dsh: {} } },
+      })
+    }))
+
+    const checked = await checkUpdates('web', false, dir)
+    expect(checked['@acme/private-plugin']).toMatchObject({ latest: '2.0.0', updateAvailable: true })
+    expect(calls.map(call => call.url)).toEqual([
+      'https://npm.acme.internal/%40acme%2Fprivate-plugin/latest',
+      'https://npm.acme.internal/%40acme%2Fprivate-plugin',
+    ])
+    expect(calls.map(call => call.authorization)).toEqual(['Bearer tok-xyz', 'Bearer tok-xyz'])
+  })
 })
 
 /**
@@ -1503,4 +1829,45 @@ describe('readVersionMaturity — the exact version a dialog names (#945)', () =
   })
 
   afterEach(() => { vi.unstubAllGlobals() })
+})
+
+
+describe('host-compatible historical update selection (#1307)', () => {
+  const host = { version: '0.2.2-rc.5', packages: new Set<string>() }
+  const name = 'dsh-example'
+  const now = Date.parse('2026-11-26T00:00:00Z')
+  const old = '2026-11-20T00:00:00Z'
+  const young = '2026-11-25T23:00:00Z'
+  const release = (version: string, range?: string) => ({ name, version, ...(range ? { engines: { dsh: range } } : {}) })
+  const history = {
+    'dist-tags': { latest: '3.0.0' },
+    versions: {
+      '1.0.0': release('1.0.0', '>=0.2.2-rc.3'),
+      '1.1.0': release('1.1.0', '>=0.2.2-rc.3'),
+      '1.2.0': release('1.2.0'),
+      '1.3.0': release('1.3.0', '>=0.2.2-rc.3'),
+      '1.4.0-beta.1': release('1.4.0-beta.1', '>=0.2.2-rc.3'),
+      '1.5.0': release('1.5.0', '>=0.2.3-alpha.2'),
+      '3.0.0': release('3.0.0', '>=0.2.3-alpha.2'),
+      '4.0.0': release('4.0.0', '>=0.2.2-rc.3'),
+    },
+    time: { '1.0.0': old, '1.1.0': old, '1.2.0': old, '1.3.0': young, '1.4.0-beta.1': old, '1.5.0': old, '3.0.0': old, '4.0.0': old },
+  }
+  it('uses a known-compatible upgrade within the original ceiling, not an unknown, newer tag, or stable-to-prerelease transition', () => {
+    expect(compatibleUpdateInHistory(history, name, '1.0.0', '1.5.0', '3.0.0', host, true)).toBe('1.3.0')
+    expect(compatibleUpdateInHistory(history, name, '1.0.0', '1.5.0', '3.0.0', host, false)).toBe('1.4.0-beta.1')
+    expect(compatibleUpdateInHistory(history, name, '1.3.0', '1.5.0', '3.0.0', host, true)).toBeNull()
+  })
+  it('does not promote a compatible but young release over a mature one', () => {
+    const maturity = { minimumReleaseAgeMs: 24 * 3_600_000 }
+    expect(compatibleUpdateInHistory(history, name, '1.0.0', '1.5.0', '3.0.0', host, true, maturity, now)).toBe('1.1.0')
+    expect(compatibleUpdateInHistory(history, name, '1.0.0', '1.5.0', '3.0.0', host, true, {
+      ...maturity, exemptVersions: new Set(['1.3.0']),
+    }, now)).toBe('1.3.0')
+  })
+  it('distinguishes inconsistent/unavailable history from no compatible upgrade', () => {
+    expect(compatibleUpdateInHistory({}, name, '1.0.0', '1.5.0', '3.0.0', host, true)).toBeUndefined()
+    expect(compatibleUpdateInHistory(history, name, '1.0.0', '1.5.0', '2.0.0', host, true)).toBeUndefined()
+    expect(compatibleUpdateInHistory(history, name, '1.3.0', '1.5.0', '3.0.0', host, true)).toBeNull()
+  })
 })

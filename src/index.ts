@@ -4,16 +4,23 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
 import { dirname, isAbsolute } from 'node:path'
 import { createDesktopPluginRuntime, setHostPackageManager, type DesktopPnpmLike, type HostPackageManager } from './dsh-cli.ts'
 import { createOfficialDesktopRuntime, type OfficialPluginManagerLike } from './official-desktop.ts'
-import { isDshProfileName } from './profile.ts'
-import { setRequestGateSource, setTrustedHostsSource } from './http.ts'
+import { isDshProfileName, profileDir } from './profile.ts'
+import { admissionFacts, setRequestGateSource, setTrustedHostsSource } from './http.ts'
 import { setLauncherInstallAnchorSource } from './dsh-install.ts'
 import { mountMarketRoutes, type HostPluginActivation, type MarketConfig, type MarketHost } from './routes.ts'
 import { installDesktopMarketSettings, installMarketSettings } from './settings.ts'
-import { MAX_AUTO_REPAIR_ATTEMPTS } from './pending-updates.ts'
+import { observeStartupRepair } from './startup-repair-report.ts'
 import type { AgentsServiceLike } from './agents.ts'
+import { modelAccess, registerFindPlugin, setModelAccess, type CommandsServiceLike, type LlmLike, type ModelSelectionLike } from './find-plugin.ts'
+import { registerMarketActionCards, registerMarketActionCardSkill, type ActionCardsServiceLike, type SkillsServiceLike } from './action-cards.ts'
+import { loadRegistry } from './registry.ts'
+import { setConfigPolicyPath } from './policy.ts'
+import { githubPackageVersionAt } from './github-install-target.ts'
+import { activeRegion } from './regions.ts'
 
 export const name = 'dsh-market'
 
@@ -28,11 +35,40 @@ export const name = 'dsh-market'
  */
 const PENDING_UPDATE_REPAIR_DELAY_MS = 8_000
 
-/** Optional cordis.yml configuration; profile defaults to `web`. */
-export type Config = Partial<Pick<
-  MarketConfig,
-  'profile' | 'allowRestart' | 'maxSnapshots' | 'buildEnv' | 'npmRegistry' | 'offline' | 'catalog' | 'plugins'
->>
+/** Optional cordis.yml configuration; profile defaults to `web`. `findPluginCommand: false` keeps `/find-plugin` out of the slash menu. `policy` names an absolute policy.json path below env and OS admin locations. */
+export type Config = Partial<Pick<MarketConfig, 'profile' | 'allowRestart' | 'maxSnapshots' | 'buildEnv' | 'npmRegistry' | 'offline' | 'catalog' | 'plugins'>> & {
+  findPluginCommand?: boolean
+  policy?: string
+}
+
+/** A field the form may edit; newer hosts hand one back as a live reference (#1144). */
+const editable = <S>(schema: S): S => (schema as { extra(key: string, value: unknown): S }).extra('volatile', true)
+const valueOf = <T>(field: T | undefined): T | undefined =>
+  typeof (field as { get?: unknown } | undefined)?.get === 'function' ? (field as unknown as { get(): T }).get() : field
+
+/** dsh 0.1.7+ builds its form from `plugin.Config` and writes `simplify(config)` back, so every field the market reads is named here or the first form save deletes it. Each is loose: an older composition still boots, a mistyped value is dropped, and neither editable field takes a default, so "unconfigured" stays distinguishable (#1144, #229). */
+// The four intranet fields (`npmRegistry` / `offline` / `catalog` / `plugins`)
+// are named here for the same reason every other one is: a field the market
+// reads but the form does not name gets deleted by the first save (#1144).
+// They are deliberately NOT `editable` — intranet mode is an operator's
+// statement about a whole network, made in cordis.patch.yml and read at boot,
+// not a switch to flip mid-session. The registry address is the one exception,
+// and it has its own runtime path: the settings card writes it through the
+// market's state, which outranks this config (see `setConfiguredNpmRegistry`).
+export const Config = z.object({
+  profile: z.string().loose(),
+  channel: z.string().loose(),
+  region: z.string().loose(),
+  allowRestart: editable(z.boolean().loose()),
+  maxSnapshots: editable(z.number().loose()),
+  findPluginCommand: z.boolean().loose(),
+  policy: z.string().loose(),
+  npmRegistry: z.string().loose(),
+  offline: z.boolean().loose(),
+  catalog: z.string().loose(),
+  plugins: z.array(z.string()).loose(),
+  buildEnv: z.dict(z.any()).loose().extra('default', undefined),
+}).loose()
 
 /**
  * Structural subset of the dsh launcher's public `profileContext` service —
@@ -226,14 +262,52 @@ export function useTrustedHosts(ctx: Context): () => void {
     }
     return hosts
   })
+  // The gate below calls `connection.admit`, which verifies the browser login
+  // through `connection.authentication`. Cordis resolves a service property
+  // through the context the service was READ from, not the one that provided
+  // it: reading the connection from this plugin's own context — which
+  // declares `webServer` and `loader`, never the registry — made `admit`
+  // throw `cannot get property "connection.authentication" without inject`.
+  // The fence turns any throw into 403, so every route answered 403 for every
+  // browser, signed in or not, on every host that replaced `requestRejection`
+  // with `admit` (#1299).
+  //
+  // Declaring the registry is what makes that read legal, and the declared
+  // scope is what the call has to be made from. A host that has no registry —
+  // every release before `admit` existed — leaves the scope cold, and the
+  // source below then reads the connection from here exactly as it always
+  // did: `requestRejection` needs no such declaration. A host that has one
+  // makes both branches reachable, which is the whole point.
+  let gateCtx: Context | undefined
+  const gateScope = ctx.inject(['connection', 'connection.authentication'], (loginCtx: Context) => {
+    gateCtx = loginCtx
+    return () => { if (gateCtx === loginCtx) gateCtx = undefined }
+  })
   // The same service carries the host's request gate (#603): its fence plus
   // its browser login, the check its own API runs. Read per request for the
   // same reason as the authorities above.
   const previousGate = setRequestGateSource(() => {
-    const connection = ctx.get('connection') as { requestRejection?: unknown } | undefined
-    const gate = connection?.requestRejection
-    return typeof gate === 'function'
-      ? (request => (gate as (request: unknown) => number | undefined).call(connection, request))
+    const connection = (gateCtx ?? ctx).get('connection') as { requestRejection?: unknown; admit?: unknown } | undefined
+    // Fail closed while the host's async `connection` service is still
+    // initializing (or has been disposed). Every supported DSH host —
+    // including 0.1.0-rc.8 — registers `connection` once started; only a
+    // mounted `connection` without `requestRejection` or `admit` means a
+    // legacy host with no browser login.
+    if (connection === undefined) return () => 503
+    const gate = connection.requestRejection
+    if (typeof gate === 'function') {
+      return request => (gate as (request: unknown) => number | undefined).call(connection, request)
+    }
+    // DSH 0.2.3 removed requestRejection for `admit(request)`: the Host/Origin
+    // fence, then the registered credential providers, answering `{ peer }` or
+    // `{ rejection: status }` (#1289). Without this the gate quietly became a
+    // no-op on those hosts.
+    const admit = connection.admit
+    return typeof admit === 'function'
+      ? (request => {
+        const answer = (admit as (facts: unknown) => { rejection?: unknown } | undefined).call(connection, admissionFacts(request))
+        return typeof answer?.rejection === 'number' ? answer.rejection : answer === undefined ? 403 : undefined
+      })
       : undefined
   })
   // The setter returns the PREVIOUS source, not a restore closure — the same
@@ -241,6 +315,11 @@ export function useTrustedHosts(ctx: Context): () => void {
   return () => {
     setTrustedHostsSource(previous)
     setRequestGateSource(previousGate)
+    // The scoped fiber holds the only declaration that made the gate readable;
+    // keeping it alive after the source is pulled back would leave a dependency
+    // on a host that may never provide it.
+    void Promise.resolve(gateScope.dispose()).catch(() => {})
+    gateCtx = undefined
   }
 }
 
@@ -273,11 +352,21 @@ export function useLauncherInstallAnchor(ctx: Context): () => void {
   }
 }
 
+/** Wire an optional `policy` path from cordis.yml into policy resolution and restore on dispose. */
+export function useConfigPolicyPath(path: unknown): () => void {
+  const next = typeof path === 'string' && isAbsolute(path.trim()) ? path.trim() : null
+  const previous = setConfigPolicyPath(next)
+  return () => {
+    setConfigPolicyPath(previous)
+  }
+}
+
 export function apply(ctx: Context, config?: Config): void {
   ctx.inject(['webServer', 'loader'], (hostCtx: Context) => {
     const host = hostCtx as unknown as MarketEffectHost
-    // Before any branch mounts: every host-version surface reads detection
-    // through the anchor, so it has to be in place before those exist.
+    // Before any branch mounts: policy resolution and host-version detection
+    // both need their launcher/config inputs ready before routes serve traffic.
+    host.effect(() => useConfigPolicyPath(valueOf(config?.policy)), 'dsh-market: config policy path')
     host.effect(() => useLauncherInstallAnchor(ctx), 'dsh-market: launcher install anchor')
     const desktopProfiles = ctx.get('desktopProfiles') as DesktopProfilesLike | undefined
     if (desktopProfiles === undefined) {
@@ -330,6 +419,24 @@ export function apply(ctx: Context, config?: Config): void {
           // globally: other official-desktop installs still go through the
           // manager (#702). The market itself is the one exception (#982).
           hostPackageManagerOf(profileContext),
+          {
+            // A Git bundle's in-place update names the exact version of the
+            // commit it installs; the commit's package.json is the only place
+            // that number lives.
+            gitVersionAt: spec => githubPackageVersionAt(spec, activeRegion()),
+            // dsh 0.2.2+ announces the steps of an in-place update; the page
+            // shows which one is running instead of one fixed line.
+            watchUpdateSteps: (requestId, listener) => {
+              const subscribe = (hostCtx as unknown as {
+                on?: (event: string, listener: (progress: { requestId?: string; step?: string }) => void) => () => void
+              }).on
+              if (typeof subscribe !== 'function') return () => {}
+              const dispose = subscribe.call(hostCtx, 'plugin-manager/update-state', progress => {
+                if (progress.requestId === requestId && typeof progress.step === 'string') listener(progress.step)
+              })
+              return typeof dispose === 'function' ? dispose : () => {}
+            },
+          },
         )
         const resolved: MarketConfig = {
           profile: profileName,
@@ -341,15 +448,15 @@ export function apply(ctx: Context, config?: Config): void {
           },
           desktopHost: true,
           allowRestart: false,
-          maxSnapshots: config?.maxSnapshots,
+          maxSnapshots: valueOf(config?.maxSnapshots),
           // Where packages come from, on a network that serves them itself.
           // Copied here for the same reason `buildEnv` was #527's miss: a
           // configured option that no construction site forwards is an option
           // the operator sets and nothing ever reads.
-          npmRegistry: config?.npmRegistry,
-          offline: config?.offline,
-          catalog: config?.catalog,
-          plugins: config?.plugins,
+          npmRegistry: valueOf(config?.npmRegistry),
+          offline: valueOf(config?.offline),
+          catalog: valueOf(config?.catalog),
+          plugins: valueOf(config?.plugins),
           // The third construction site, and the one #527's review caught
           // missing: a `buildEnv` configured in cordis.yml was silently
           // dropped on the official desktop host — the very host the feature
@@ -361,22 +468,29 @@ export function apply(ctx: Context, config?: Config): void {
         installDesktopMarketSettings(ctx)
         host.effect(() => {
           const restoreTrustedHosts = useTrustedHosts(ctx)
-          const disposeRoutes = mountMarketRoutes(host, resolved, runtime, agentsLookupOf(ctx))
+          const startupRepair = observeStartupRepair(profileName, profileDir(profileName, profileDirectory))
+          const disposeRoutes = mountMarketRoutes(host, {
+            ...resolved, startupRepair: startupRepair.read, dismissStartupRepair: startupRepair.dismiss,
+          }, runtime, agentsLookupOf(ctx))
+          let started = false
           const repairTimer = setTimeout(() => {
+            started = true
             void runtime.repairPendingUpdates().then(report => {
-              if (report.reinstalled.length === 0 && report.failed.length === 0) return
-              const abandoned = report.abandoned.length === 0
-                ? ''
-                : `, ${String(report.abandoned.length)} given up on after ${String(MAX_AUTO_REPAIR_ATTEMPTS)} starts — reinstall from Settings → Plugins: ${report.abandoned.join(', ')}`
-              console.warn(`dsh-market: ${String(report.reinstalled.length)} interrupted update(s) reinstalled, ${String(report.failed.length)} still pending${abandoned}`)
-            })
+              startupRepair.finish(report)
+              // Exhausted updates are logged once by the journal and remain visible in Tasks.
+              const pending = report.failed.filter(entry => entry.cause !== 'abandoned').length
+              if (report.reinstalled.length > 0 || pending > 0) {
+                console.warn(`dsh-market: ${String(report.reinstalled.length)} interrupted update(s) reinstalled, ${String(pending)} still pending`)
+              }
+            }, () => { startupRepair.finish() })
           }, PENDING_UPDATE_REPAIR_DELAY_MS)
           repairTimer.unref?.()
           return async () => {
             clearTimeout(repairTimer)
-            disposeRoutes()
+            if (!started) startupRepair.finish()
+            const routesDisposed = disposeRoutes()
             restoreTrustedHosts()
-            await runtime.dispose()
+            await Promise.all([routesDisposed, runtime.dispose()])
           }
         }, 'dsh-market: official Desktop routes and package operations')
         return
@@ -401,14 +515,14 @@ export function apply(ctx: Context, config?: Config): void {
         // would turn "the operator said nothing" into "the operator said
         // yes", and restartAllowed() could no longer tell them apart — which
         // is exactly the distinction supervisor detection needs (#229).
-        allowRestart: config?.allowRestart,
-        maxSnapshots: config?.maxSnapshots,
+        allowRestart: valueOf(config?.allowRestart),
+        maxSnapshots: valueOf(config?.maxSnapshots),
         // The npm registry this network serves. Same forwarding rule as the
         // desktop branch above; see `MarketConfig.npmRegistry`.
-        npmRegistry: config?.npmRegistry,
-        offline: config?.offline,
-        catalog: config?.catalog,
-        plugins: config?.plugins,
+        npmRegistry: valueOf(config?.npmRegistry),
+        offline: valueOf(config?.offline),
+        catalog: valueOf(config?.catalog),
+        plugins: valueOf(config?.plugins),
         // Build-time environment (#336); undefined means "inherit", and the
         // settings wiring below is what makes it editable at runtime.
         buildEnv: config?.buildEnv,
@@ -420,8 +534,9 @@ export function apply(ctx: Context, config?: Config): void {
         const restoreTrustedHosts = useTrustedHosts(ctx)
         const disposeRoutes = mountMarketRoutes(host, resolved, undefined, agentsLookupOf(ctx))
         return () => {
-          disposeRoutes()
+          const routesDisposed = disposeRoutes()
           restoreTrustedHosts()
+          return routesDisposed
         }
       }, 'dsh-market: http routes')
       return
@@ -454,14 +569,14 @@ export function apply(ctx: Context, config?: Config): void {
         // Relaunching a raw Electron process would bypass Desktop's launcher
         // lifecycle. The shell remains responsible for restart in this mode.
         allowRestart: false,
-        maxSnapshots: config?.maxSnapshots,
+        maxSnapshots: valueOf(config?.maxSnapshots),
         // Same forwarding rule as the other two branches: this is the branch
         // Desktop actually takes, so an internal registry has to reach here or
         // it reaches nowhere.
-        npmRegistry: config?.npmRegistry,
-        offline: config?.offline,
-        catalog: config?.catalog,
-        plugins: config?.plugins,
+        npmRegistry: valueOf(config?.npmRegistry),
+        offline: valueOf(config?.offline),
+        catalog: valueOf(config?.catalog),
+        plugins: valueOf(config?.plugins),
         // The operator's pinned build environment applies in Desktop mode
         // too: Desktop's packaged pnpm still runs plugin build scripts.
         buildEnv: config?.buildEnv,
@@ -480,11 +595,55 @@ export function apply(ctx: Context, config?: Config): void {
         // market can ask for a replay instead of mounting a second entry.
         const disposeRoutes = mountMarketRoutes(host, resolved, runtime, agentsLookupOf(ctx), desktopProfiles.pluginActivation)
         return async () => {
-          disposeRoutes()
+          const routesDisposed = disposeRoutes()
           restoreTrustedHosts()
-          await runtime.dispose()
+          await Promise.all([routesDisposed, runtime.dispose()])
         }
       }, 'dsh-market: Desktop http routes and package operations')
     })
+  })
+
+  // The user's own model, for `/find-plugin` and the market's AI search. Both
+  // services are read at call time: a host without them answers "no model".
+  setModelAccess({
+    llm: () => ctx.get('llm') as LlmLike | undefined,
+    defaultSelection: () => {
+      const config = ctx.get('agentDefaultModel') as { currentSelection(): ModelSelectionLike } | undefined
+      try { return config?.currentSelection() } catch { return undefined }
+    },
+  })
+
+  // Native DSH Action Cards (0.2.2+ / 0.2.3-alpha): lets the assistant offer a
+  // clickable community-plugin install card below answers with persistent
+  // decision state. Optional nested inject so older hosts ignore it silently.
+  ctx.inject(['actionCards'], (cardsCtx: Context) => {
+    const actionCards = (cardsCtx as unknown as { actionCards?: ActionCardsServiceLike }).actionCards
+    if (typeof actionCards?.register !== 'function') return
+    ;(cardsCtx as unknown as MarketEffectHost).effect(
+      () => registerMarketActionCards(actionCards, { loadRegistry: () => loadRegistry() }),
+      'dsh-market: action cards',
+    )
+    cardsCtx.inject(['skills'], (skillsCtx: Context) => {
+      const skills = (skillsCtx as unknown as { skills?: SkillsServiceLike }).skills
+      if (skills === undefined) return
+      ;(skillsCtx as unknown as MarketEffectHost).effect(
+        () => registerMarketActionCardSkill(actionCards, skills),
+        'dsh-market: action card skill',
+      )
+    })
+  })
+
+  // `/find-plugin` in the chat. Only hosts that ship the command registry
+  // (dsh-commands) offer it; on an older host this never runs and nothing
+  // else depends on it. `findPluginCommand: false` opts out of it entirely,
+  // for operators who keep the slash menu short; the market's own AI search is
+  // unaffected.
+  if (valueOf(config?.findPluginCommand) === false) return
+  ctx.inject(['commands'], (commandsCtx: Context) => {
+    const commands = (commandsCtx as unknown as { commands: CommandsServiceLike }).commands
+    ;(commandsCtx as unknown as MarketEffectHost).effect(
+      () => registerFindPlugin(commands, () => loadRegistry(), modelAccess()),
+      'dsh-market: /find-plugin command',
+    )
   })
 }

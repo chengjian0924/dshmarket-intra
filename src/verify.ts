@@ -31,7 +31,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { createRequire, isBuiltin } from 'node:module'
 import { Script } from 'node:vm'
 import { join } from 'node:path'
-import { listHotMounts, patchBlockerReason, scanPatch } from './hot.ts'
+import { hotMountFailure, listLiveHotMounts, patchBlockerReason, scanPatch } from './hot.ts'
 import { userPatchPackageReferences } from './patch.ts'
 import { nameMatchesPackage } from './entry-identity.ts'
 import { bundlePatchInsertedIds, declaredBundlePatchFiles, hasDshManifest, hasLoadableEntry, pluginSubdirs, profileDir, readInstalled } from './profile.ts'
@@ -97,6 +97,21 @@ function profilePatchMentions(activeProfileDir: string, name: string): boolean {
     return Object.values(row).some(visit)
   }
   return rows.some(visit)
+}
+
+const isRow = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+/** The Agent presets in the profile's own patch that mount this package (#1144).
+ * A preset owns its plugin rows and mounts them per session, so nothing there
+ * ever reaches the loader — this row is the only evidence it runs, and where. */
+function presetLoadsReason(dir: string, name: string): string | null {
+  const rows = parsePatchFile(join(dir, 'cordis.patch.yml')) ?? []
+  const ids = rows.flatMap(row => !isRow(row) || row.id !== 'agent-preset' || !isRow(row.config) || !Array.isArray(row.config.presets) ? []
+    : row.config.presets.flatMap(preset => !isRow(preset) || typeof preset.id !== 'string' || !Array.isArray(preset.plugins) ? []
+      : preset.plugins.some(p => isRow(p) && nameMatchesPackage(p.name, name)) ? [preset.id] : []))
+  if (ids.length === 0) return null
+  const list = [...new Set(ids)]
+  return `已装入预设组合（${list.join('、')}）：运行于这些预设的会话会加载它 / loaded by these Agent presets (${list.join(', ')}): sessions running them load it`
 }
 
 /** The profile manifest's `dsh.profile.bundles` — what the CLI reconciled. */
@@ -473,7 +488,7 @@ export function defaultHostRuntimeFacts(activeProfileDir: string): HostRuntimeFa
 export function verifyActivation(
   profile: string,
   name: string,
-  live: ReadonlySet<string> = new Set(listHotMounts()),
+  live: ReadonlySet<string> = new Set(listLiveHotMounts()),
   explicitDir?: string,
   isDisabled = false,
   hostFacts?: HostRuntimeFacts,
@@ -510,6 +525,9 @@ export function verifyActivation(
       hot: false,
     }
   }
+
+  const mountFailure = hotMountFailure(name, activeProfileDir)
+  if (mountFailure !== null) return { state: 'failed', reasons: [mountFailure], bundle: inBundles, hot: false }
 
   const dir = join(activeProfileDir, 'node_modules', name)
   // OBSERVED beats INFERRED (#135): the loader inventory is ground truth, so
@@ -557,6 +575,10 @@ export function verifyActivation(
     const more = carried.length > 3 ? `等 ${carried.length} 个` : ''
     const shownEn = carried.slice(0, 3).join(', ')
     const moreEn = carried.length > 3 ? ` and ${carried.length - 3} more` : ''
+    // #1144: a dependency with no dsh field loads per session when an Agent
+    // preset names it — nothing else can show that.
+    const reason = carried.length === 0 ? presetLoadsReason(activeProfileDir, name) : null
+    if (reason !== null) return { state: 'inert', loadedByProfile: true, reasons: [reason], bundle: false, hot: false }
     return {
       state: 'inert',
       reasons: [carried.length > 0
@@ -685,7 +707,7 @@ export function verifyActivation(
       state: 'restart',
       reasons: [
         scan !== null && scan.blocker !== null
-          ? patchBlockerReason(scan.blocker, scan.key)
+          ? patchBlockerReason(scan.blocker, scan.key, scan.off)
           : '已进入 profile bundle 层但本次未能热挂载;重启后生效 / in the bundle layer but not hot-mounted this session — it activates on restart',
       ],
       bundle: true,
@@ -834,6 +856,10 @@ export interface BundleCheck {
 const STRING_ASSIGNMENT = /(?:^|[^\w$.])(?:var|let|const)?\s*([A-Za-z_$][\w$]*)\s*=\s*(['"])([^'"\\\n]*)\2/gu
 const CONFIG_FORMS_GET = /configForms\s*\.\s*get\s*\(\s*(?:([A-Za-z_$][\w$]*)|(['"])([^'"\\\n]*)\2)\s*\)/gu
 
+// Match quoted text and escaped slashes first: a URL or a literal "/*"
+// must not swallow the live code that follows it on a bundled line.
+const QUOTED_OR_COMMENT = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|\\\/|\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?(?:\*\/|$)/gu
+
 /** A value that is a plain loader entry id: a backslash means it is not one. */
 function plainNamespace(value: string): string | null {
   return value !== '' && value.length <= 200 && !value.includes('\\') && /^[\w@/.:-]+$/u.test(value) ? value : null
@@ -857,14 +883,19 @@ export function configFormNamespaces(source: string): string[] {
   // substring searches IS the whole cost (0.23ms measured), and only a client
   // that actually asks for a config pays for a scan.
   if (!source.includes('configForms') || !source.includes('configForms.get')) return []
+  // Comments can both invent a lookup and make a real constant look
+  // reassigned (#1464). Keep a separator so adjacent tokens stay apart.
+  const code = source.includes('//') || source.includes('/*')
+    ? source.replace(QUOTED_OR_COMMENT, token => token.startsWith('/') ? ' ' : token)
+    : source
   const constants = new Map<string, string | null>()
-  for (const match of source.matchAll(STRING_ASSIGNMENT)) {
+  for (const match of code.matchAll(STRING_ASSIGNMENT)) {
     const name = match[1]!
     const value = plainNamespace(match[3]!)
     constants.set(name, constants.has(name) || value === null ? null : value)
   }
   const namespaces = new Set<string>()
-  for (const match of source.matchAll(CONFIG_FORMS_GET)) {
+  for (const match of code.matchAll(CONFIG_FORMS_GET)) {
     // A namespace is a loader entry id: no escapes, no whitespace runs, no
     // arbitrary length. Anything else is not this pattern and stays out.
     const value = plainNamespace(match[3] ?? '') ?? constants.get(match[1]!) ?? null

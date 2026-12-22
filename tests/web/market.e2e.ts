@@ -35,7 +35,12 @@ async function pinHostFilterOff(page: Page): Promise<void> {
   })
 }
 
-/** If a prior run left the filter on, wait until the note stops saying "checking". */
+/**
+ * If a prior run left the filter on, wait until the note stops saying
+ * "checking". (The note now appears only once the page is fully checked, so
+ * this returns at once; it stays as the single place that would catch a
+ * regression back to a half-finished count.)
+ */
 async function waitHostFilterQuiet(page: Page): Promise<void> {
   await page.waitForFunction(() => {
     const note = (globalThis as any).document.querySelector('[class*="hostFilterNote"]')
@@ -58,18 +63,8 @@ describe.skipIf(!HAS_DSH)('web e2e: plugin market', () => {
     tripwire = watchConsole(page)
     await pinHostFilterOff(page)
     await openMarketPage(page, scaffold)
-    // A fresh home greets with onboarding dialogs (testing notice, API-key
-    // prompt, …); click through whichever appear until none are left.
-    const passes = /^(Continue|继续|Configure later|稍后配置)$/
-    for (let round = 0; round < 5; round++) {
-      const button = page.getByRole('button', { name: passes }).first()
-      try {
-        await button.waitFor({ timeout: round === 0 ? 30_000 : 3000 })
-        await button.click()
-      } catch {
-        break // no more dialogs
-      }
-    }
+    await openMarketUi(page)
+    await waitMarketCatalog(page)
   })
 
   afterAll(async () => {
@@ -96,9 +91,7 @@ describe.skipIf(!HAS_DSH)('web e2e: plugin market', () => {
     expect(resolved.border).not.toBe('')
   })
 
-  it('opens Settings → Plugin Market and renders the catalog paginated', async () => {
-    await openMarketUi(page)
-    await waitMarketCatalog(page)
+  it('opens the market from its default entry and renders the catalog paginated (#1294)', async () => {
     // Direct children only: a card with curated screenshots nests a
     // `.cardShots`/`.cardShot` thumbnail strip, and both class names also
     // match the loose `[class*="card"]` substring — counting descendants
@@ -109,23 +102,6 @@ describe.skipIf(!HAS_DSH)('web e2e: plugin market', () => {
     expect(cards).toBe(24)
     // Numbered pager: primitives Buttons inside the pager row.
     expect(await page.locator('[class*="pager"] button').count()).toBeGreaterThan(0)
-    // The pager must stay on ONE line inside the fixed-width settings dialog
-    // (800px panel − 188px nav − 48px padding → ~556px content column):
-    // every button aligns to one row and none is clipped past the row edge
-    // (a centered nowrap row overflows on BOTH sides, which the host's
-    // overflow-x hidden turns into invisible controls).
-    const pagerRow = page.locator('[class*="pager"]').first()
-    const layout = await pagerRow.evaluate(row => {
-      const rect = row.getBoundingClientRect()
-      const btns = [...row.querySelectorAll('button')].map(b => b.getBoundingClientRect())
-      const tops = new Set(btns.map(b => Math.round(b.top + b.height / 2)))
-      return {
-        oneRow: tops.size === 1,
-        clipped: btns.some(b => b.left < rect.left - 1 || b.right > rect.right + 1),
-      }
-    })
-    expect(layout.oneRow).toBe(true)
-    expect(layout.clipped).toBe(false)
   })
 
   it('shows its own version next to the heading', async () => {
@@ -152,7 +128,7 @@ describe.skipIf(!HAS_DSH)('web e2e: plugin market', () => {
   it('search and category filter the grid', async () => {
     await waitHostFilterQuiet(page)
     const search = page.getByPlaceholder(/搜索插件|Search plugins/)
-    const gridNames = () => page.locator('[class*="masonryCol"] [class*="nm"]').allTextContents()
+    const gridNames = () => page.locator('[class*="masonryCol"] [class*="nmButton"]').allTextContents()
 
     const beforeSearch = await gridNames()
     await search.fill('memory')
@@ -212,7 +188,7 @@ describe.skipIf(!HAS_DSH)('web e2e: plugin market', () => {
     await page.getByRole('button', { name: /^(发现|Discover)$/ }).click()
     await waitHostFilterQuiet(page)
     const search = page.getByPlaceholder(/搜索插件|Search plugins/)
-    const gridNames = () => page.locator('[class*="masonryCol"] [class*="nm"]').allTextContents()
+    const gridNames = () => page.locator('[class*="masonryCol"] [class*="nmButton"]').allTextContents()
 
     for (const [compact, spaced] of [['MCP管理', 'MCP 管理'], ['管理MCP', '管理 MCP']]) {
       await search.fill(compact)
@@ -243,6 +219,44 @@ describe.skipIf(!HAS_DSH)('web e2e: plugin market', () => {
     const cancel = page.getByRole('button', { name: /^(取消|Cancel)$/ }).first()
     await cancel.waitFor({ timeout: 5000 })
     await cancel.click()
+  })
+
+  it('keeps the detailed failure message when a Host task also has a history entry', async () => {
+    const reason = 'Unable to open the plugin archive.'
+    const pattern = '**/dsh-market/status*'
+    // The Host/Chromium composition is real. Only the task projection is a
+    // synthetic status fixture, so this test never has to start or disrupt
+    // actual Agent work or install a deliberately broken plugin.
+    await page.route(pattern, async route => {
+      const response = await route.fetch()
+      const status = await response.json()
+      const operationId = `${String(status.boot)}-drain-failure-fixture`
+      const now = Date.now()
+      await route.fulfill({ response, json: {
+        ...status,
+        drainOperations: [{
+          operationId, kind: 'update', name: 'failure-fixture', state: 'failed',
+          createdAt: now - 1000, startedAt: now - 900, finishedAt: now, wait: null,
+          failure: { code: 'MUTATION_FAILED', message: reason }, outcome: null,
+        }],
+        drainHistory: [{
+          at: now, id: operationId, kind: 'update', name: 'failure-fixture',
+          state: 'failed', agentsAtStart: 0, agentsAtEnd: 0,
+        }],
+      } })
+    })
+    try {
+      await page.reload({ waitUntil: 'load' })
+      await openMarketUi(page)
+      await waitMarketCatalog(page)
+      await page.getByRole('button', { name: /^(任务|Tasks)$/ }).click()
+      const detail = page.getByText(reason, { exact: true })
+      await detail.waitFor({ state: 'visible', timeout: 5000 })
+      expect(await detail.count()).toBe(1)
+      expect(await page.getByText(/上次排队的操作失败了|The last deferred operation failed/).count()).toBe(0)
+    } finally {
+      await page.unroute(pattern)
+    }
   })
 
   it('no console errors across the whole journey', () => {

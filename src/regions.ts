@@ -25,9 +25,10 @@
  * network that has none of them cannot be served by a table it cannot edit.
  */
 
+import { getPolicy } from './policy.ts'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { offlineMode, offlineReachable } from './offline.ts'
+import { offlineMode, offlineReachable } from './intranet.ts'
 
 /** A region the market can download from. */
 export type Region = 'global' | 'china'
@@ -468,9 +469,20 @@ export function setCustomGithubProxy(proxy: string | null): void {
   resetGithubRoutePreferences()
 }
 
+/** The policy's GitHub prefix, when it names a usable one. */
+function policyGithubProxy(): string | null {
+  const value = getPolicy().mirrors.githubProxy
+  return value === undefined ? null : normalizeGithubProxy(value)
+}
+
+/** Whether an administrator's policy (not just the environment) fixed the GitHub route. */
+export function githubProxyByPolicy(): boolean {
+  return policyGithubProxy() !== null
+}
+
 /** Whether the operator-owned environment variable disables UI changes. */
 export function githubProxyManaged(env: NodeJS.ProcessEnv = process.env): boolean {
-  return override(env, 'DSHM_GITHUB_PROXY') !== null
+  return policyGithubProxy() !== null || override(env, 'DSHM_GITHUB_PROXY') !== null
 }
 
 /**
@@ -529,14 +541,17 @@ function withCustomProxy(proxy: string, base: GithubRoute[]): GithubRoute[] {
  */
 export function routesFor(region: Region, env: NodeJS.ProcessEnv = process.env): RegionRoutes {
   const base = ROUTES[region]
-  const npmMirror = override(env, 'DSHM_NPM_MIRROR')
-  const githubProxy = override(env, 'DSHM_GITHUB_PROXY') ?? customGithubProxy
-  const catalog = override(env, 'DSHM_REGISTRY_URL')
+  // An administrator's policy outranks the environment and the region: it is
+  // the one setting a user cannot be left to override (src/policy.ts).
+  const mirrors = getPolicy().mirrors
+  const npmMirror = mirrors.npm ?? override(env, 'DSHM_NPM_MIRROR')
+  const githubProxy = policyGithubProxy() ?? override(env, 'DSHM_GITHUB_PROXY') ?? customGithubProxy
+  const catalog = mirrors.catalog ?? override(env, 'DSHM_REGISTRY_URL')
   const offline = offlineMode()
   // In intranet mode an unnamed registry is the address the offline bundle
   // listens on, not npm's: the public one is blocked by the fence, so falling
   // back to it guarantees a market with nothing in it. Everything that names
-  // a registry still wins (env, then the composition).
+  // a registry still wins (policy, then env, then the composition).
   const registry = npmMirror ?? configuredRegistry ?? (offline ? OFFLINE_DEFAULT_REGISTRY : base.npmRegistry)
   const githubRoutes: GithubRoutes = githubProxy === null
     ? {

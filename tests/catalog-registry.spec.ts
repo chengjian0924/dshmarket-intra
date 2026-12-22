@@ -21,7 +21,7 @@ import { createServer, type Server } from 'node:http'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { catalogFromRegistry } from '../src/catalog-registry.ts'
-import { setOfflineMode } from '../src/offline.ts'
+import { setOfflineMode } from '../src/intranet.ts'
 import { routesFor, setConfiguredCatalog, setConfiguredNpmRegistry, setConfiguredPlugins } from '../src/regions.ts'
 import { forgetCatalog, loadRegistry } from '../src/registry.ts'
 

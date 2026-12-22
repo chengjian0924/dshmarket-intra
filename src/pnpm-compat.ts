@@ -17,6 +17,8 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { CHINA_NPM_REGISTRY } from './regions.ts'
+import { classifyPeer } from './compatibility.ts'
+import { strictPublishTime } from './release-candidates.ts'
 
 /**
  * Decide the argv for a `dsh plugin <add|remove> …` call in the given profile.
@@ -49,7 +51,7 @@ export interface PnpmFailure {
     | 'fetch-404' | 'no-matching-version' | 'exact-version-missing' | 'transient-network' | 'fetch-timeout'
     | 'unexpected-store' | 'patch-failed' | 'unused-patch' | 'missing-tarball-integrity' | 'windows-file-locked'
     | 'profile-file-locked'
-    | 'pnpm-unusable' | 'missing-local-dependency' | 'unparseable-build-key' | 'native-oom' | 'ssh-auth-failed'
+    | 'pnpm-unusable' | 'missing-local-dependency' | 'unparseable-build-key' | 'native-oom' | 'ssh-auth-failed' | 'git-network-failed'
     | 'host-incompatible-install'
     | 'lockfile-broken' | 'lockfile-outdated' | 'pnpm-stalled' | 'profile-write-lock'
   /** Bilingual, actionable message shown to the user instead of the raw wall of text. */
@@ -86,7 +88,12 @@ export interface PnpmFailure {
  * deliberately absent: retrying those just doubles the wait for bad news.
  */
 export function isTransientPnpmFailure(output: string): boolean {
-  return /ERR_PNPM_FETCH_5\d\d|ERR_PNPM_META_FETCH_FAIL|FetchError|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|socket hang up|network timeout/i.test(output)
+  // pnpm 11's undici reports connection failures through its own codes
+  // (`UND_ERR_CONNECT_TIMEOUT`, `UND_ERR_SOCKET`, …) instead of the older
+  // `ETIMEDOUT`/`ECONNRESET` pair. They are the same momentary shape and
+  // deserve the same #83 retry; without them a direct Release-asset download
+  // that times out is reported as a permanent failure (#1325).
+  return /ERR_PNPM_FETCH_5\d\d|ERR_PNPM_META_FETCH_FAIL|FetchError|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_CLOSED|socket hang up|network timeout|fetch failed/i.test(output)
 }
 
 /**
@@ -98,6 +105,10 @@ export function isTransientPnpmFailure(output: string): boolean {
  * mention plus an unrelated `ECONNRESET` elsewhere (e.g. codeload) must not
  * push the user to switch Download region.
  */
+function isGithubReleaseAssetDownload(output: string): boolean {
+  return /https:\/\/github\.com\/[^\s"'<>]+\/releases\/download\/[^\s"'<>]+/i.test(output)
+}
+
 function isChinaMirrorTarballReset(output: string): boolean {
   const hostPath = CHINA_NPM_REGISTRY.replace(/^https?:\/\//i, '')
   const escaped = hostPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -157,8 +168,9 @@ function withDecodedPnpmDiagnostics(output: string): string {
     const trimmed = line.trim()
     if (!trimmed.startsWith('{')) continue
     try {
-      const event = JSON.parse(trimmed) as { message?: unknown; err?: unknown }
+      const event = JSON.parse(trimmed) as { message?: unknown; diagnostic?: unknown; err?: unknown }
       if (typeof event.message === 'string') messages.push(event.message)
+      if (typeof event.diagnostic === 'string') messages.push(event.diagnostic)
       if (typeof event.err === 'object' && event.err !== null) {
         const message = (event.err as Record<string, unknown>).message
         if (typeof message === 'string') messages.push(message)
@@ -212,6 +224,58 @@ function integrityViolators(diagnostic: string): string[] {
   )
   for (const match of diagnostic.matchAll(listed)) add(match[1])
   return found
+}
+
+const GIT_PROXY_ERROR_RE = /over proxy\s+\S+|Could(?:n't| not) resolve proxy|Received HTTP code \d+ from proxy after CONNECT|Proxy CONNECT aborted/i
+const GIT_NETWORK_ERROR_RE = /Failed to connect to\b|Could(?:n't| not) connect to server|Could(?:n't| not) resolve host|Connection timed out|Operation timed out|Timed out|Connection was reset|Connection refused|Network is unreachable|Recv failure:|Empty reply from server|OpenSSL SSL_connect|gnutls_handshake|schannel:|SSL_ERROR_SYSCALL|SSL connection timeout|Failed receiving HTTP2 data|HTTP\/2 stream \d+ was not closed cleanly/i
+const SAFE_HOST_PORT_RE = /^[A-Za-z0-9._:\[\]-]+$/
+
+function sanitizeHostPort(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (trimmed === '') return undefined
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    try {
+      const host = new URL(trimmed).host
+      return host !== '' && SAFE_HOST_PORT_RE.test(host) ? host : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const withoutUserinfo = trimmed.includes('@') ? trimmed.slice(trimmed.lastIndexOf('@') + 1) : trimmed
+  const hostPort = (withoutUserinfo.split('/')[0] ?? '').replace(/\.+$/, '')
+  return hostPort !== '' && SAFE_HOST_PORT_RE.test(hostPort) ? hostPort : undefined
+}
+
+/**
+ * Parse a git HTTP(S) transport failure (`fatal: unable to access '<url>': …`),
+ * distinguishing proxy failures from direct network failures (#1090).
+ *
+ * Only hostnames/proxy addresses are extracted — never URL credentials or paths.
+ * HTTP status responses (403/404/500) and generic access lines without a
+ * transport error are deliberately left unclassified.
+ */
+function parseGitNetworkFailure(diagnostic: string): { host?: string; proxy?: string; viaProxy: boolean } | null {
+  const match = /fatal:\s+unable to access\s+['"](https?:\/\/[^'"]+)['"]:\s*([^\r\n]+)/i.exec(diagnostic)
+  if (match === null) return null
+  const reason = match[2]!
+  const viaProxy = GIT_PROXY_ERROR_RE.test(reason)
+  if (!viaProxy && !GIT_NETWORK_ERROR_RE.test(reason)) return null
+  let host: string | undefined
+  try {
+    const parsed = new URL(match[1]!).hostname
+    if (parsed !== '' && SAFE_HOST_PORT_RE.test(parsed)) host = parsed
+  } catch {
+    // Malformed URL; omit host rather than echoing raw text.
+  }
+  const rawProxy = viaProxy
+    ? /(?:over proxy|Could(?:n't| not) resolve proxy:)\s+([^\s,'";]+)/i.exec(reason)?.[1]
+    : undefined
+  const proxy = rawProxy === undefined ? undefined : sanitizeHostPort(rawProxy)
+  return {
+    ...(host === undefined ? {} : { host }),
+    ...(proxy === undefined ? {} : { proxy }),
+    viaProxy,
+  }
 }
 
 /**
@@ -308,6 +372,216 @@ function storeVersionSegment(path: string | undefined): string | undefined {
   return path === undefined ? undefined : /[/\\](v\d+)[/\\]*$/.exec(path)?.[1]
 }
 
+/**
+ * What the profile's OWN pnpm-workspace.yaml says about the store, and in
+ * which spelling.
+ *
+ * pnpm 11 reads the camelCase key and merely WARNs that it ignores the kebab
+ * one. Measured on 11.28.5: with `store-dir:` set, `pnpm store path` printed
+ * the default store plus
+ * `[WARN] The following settings in pnpm-workspace.yaml were ignored because
+ * they are not written in camelCase: "store-dir" (use "storeDir").`
+ * The warning goes to pnpm's stderr, which the market does not show here — so
+ * a user who spells it the way most pnpm settings are spelled has changed
+ * nothing, and the next run fails identically. Naming the spelling is the
+ * difference between a fix and a loop.
+ */
+interface StorePin {
+  /** The path the file names, quotes stripped. */
+  path: string
+  /** False for a spelling this pnpm ignores. */
+  honoured: boolean
+}
+
+function readStorePin(profileDirectory: string | undefined): StorePin | null {
+  if (profileDirectory === undefined) return null
+  let yaml: string
+  try {
+    yaml = readFileSync(join(profileDirectory, 'pnpm-workspace.yaml'), 'utf8')
+  } catch {
+    return null
+  }
+  const camel = /^storeDir:[ \t]*['"]?([^'"\r\n]+?)['"]?[ \t]*$/mu.exec(yaml)
+  if (camel !== null) return { path: camel[1]!.trim(), honoured: true }
+  const kebab = /^store-dir:[ \t]*['"]?([^'"\r\n]+?)['"]?[ \t]*$/mu.exec(yaml)
+  return kebab === null ? null : { path: kebab[1]!.trim(), honoured: false }
+}
+
+/**
+ * The store pnpm takes from the environment, which outranks the profile's
+ * own pnpm-workspace.yaml.
+ *
+ * Measured on pnpm 11.28.5 with a profile pinning one store: setting
+ * `PNPM_CONFIG_STORE_DIR` (or the lowercase `pnpm_config_store_dir`) to
+ * another path made `pnpm store path` print that other path. `npm_config_
+ * store_dir` did NOT — verified twice, with and without a workspace pin — so
+ * it is deliberately not read here: naming a variable that changes nothing
+ * would send the reader to the wrong place.
+ */
+function storeFromEnvironment(): { name: string; value: string } | null {
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined && value !== '' && /^pnpm_config_store_dir$/iu.test(name)) return { name, value }
+  }
+  return null
+}
+
+/** Two store paths the same, tolerating separator style and Windows case. */
+function sameStorePath(left: string, right: string): boolean {
+  const normalise = (path: string): string => path.replace(/\\/gu, '/').replace(/\/+$/u, '').toLowerCase()
+  return normalise(left) === normalise(right)
+}
+
+/**
+ * The way out of ERR_PNPM_UNEXPECTED_STORE, said in terms of the layer that
+ * actually decides the store (#244, #715; the layer order below was measured).
+ *
+ * The old text told every user the same thing: write the recorded store into
+ * the profile's pnpm-workspace.yaml. That is right for exactly one of the
+ * shapes this error has, and wrong — silently, repeatedly — for the others:
+ *
+ * - the file may already carry that line, in which case repeating the advice
+ *   is a loop (the reporter's profile had it, and the fix that worked was
+ *   elsewhere);
+ * - it may carry the kebab spelling, which pnpm ignores with a warning;
+ * - it may carry a DIFFERENT path from the record, so following "write the
+ *   recorded store" means first seeing the two disagree;
+ * - an environment variable outranks the file, so on those machines the
+ *   advice cannot work at all until the variable is changed;
+ * - the recorded store may no longer exist (the drive was moved or removed),
+ *   and pinning a dead path is worse than the error it replaces.
+ *
+ * Each of those is readable from files and the environment the market already
+ * has, so the message can name the one that applies — and give a command that
+ * proves the result, since this is the branch where "I followed the advice and
+ * nothing changed" has been the actual experience.
+ */
+function storeRelinkAdvice(
+  linked: string,
+  wanted: string | undefined,
+  profileDirectory: string | undefined,
+): { zh: string; en: string } {
+  const pin = readStorePin(profileDirectory)
+  const env = storeFromEnvironment()
+  const envWins = env !== null && !sameStorePath(env.value, linked)
+  const wantedZh = wanted ?? '（上面列出的那个）'
+  const wantedEn = wanted ?? 'the one listed above'
+  const paste = `storeDir: '${linked}'`
+  const verifyZh = '改完先在 profile 目录里执行 `pnpm store path` 验证：它必须**正好**打印上面第一个路径；打出别的就说明这一行没有生效，先别急着重试。'
+  const verifyEn = 'Verify before retrying: run `pnpm store path` in the profile directory — it must print the first path above, exactly. Anything else means that line did not take effect.'
+  const envZh = env === null ? '' : `（当前环境里 ${env.name}=${env.value}）`
+  const envEn = env === null ? '' : ` (currently ${env.name}=${env.value} in this environment)`
+  const ladderZh = 'pnpm 解析 store 的优先级（高→低）：--store-dir 命令行参数 → 环境变量 PNPM_CONFIG_STORE_DIR → profile 的 pnpm-workspace.yaml → 全局 pnpm 配置（`pnpm config get store-dir` 看到的就是它）→ 默认位置。'
+  const ladderEn = "The order pnpm resolves a store in (highest first): the --store-dir flag → the environment variable PNPM_CONFIG_STORE_DIR → the profile's pnpm-workspace.yaml → the global pnpm config (what `pnpm config get store-dir` reports) → the default location."
+
+  // The file already names the recorded store and the error is still here:
+  // repeating the advice cannot help. Say which layer outranked it. Checked
+  // before the "different path" case, because same-path-plus-still-failing is
+  // the loop this branch exists to end.
+  if (pin !== null && pin.honoured && sameStorePath(pin.path, linked)) {
+    const causeZh = envWins
+      ? `**上面那个环境变量把它覆盖了**：${env!.name}=${env!.value} 比 profile 文件优先，所以把 storeDir 改多少遍都没有用。`
+      : '覆盖它的是更高优先级的一层，而这个文件本身已经没有可改的地方了。'
+    const causeEn = envWins
+      ? `**The environment variable above overrides it**: ${env!.name}=${env!.value} outranks the profile file, so editing storeDir there changes nothing.`
+      : 'A higher-priority layer overrides it, and there is nothing left to change in this file.'
+    return {
+      zh: `profile 的 pnpm-workspace.yaml 已经写了 storeDir: '${pin.path}'（就是记录里的那个 store），pnpm 却仍然解析到 ${wantedZh}：这说明这一行被更高优先级的东西压住了，再改这个文件不会有任何效果。${causeZh}${ladderZh}把上面那一层改成这个路径，或者去掉它让文件生效${envWins ? `（在这个环境里，去掉 ${env!.name} 往往比改它更省事）` : ''}。${verifyZh}`,
+      en: `the profile's pnpm-workspace.yaml already pins storeDir: '${pin.path}' — the recorded store — yet pnpm still resolves ${wantedEn}, so a higher-priority layer overrides the file and editing it cannot help. ${causeEn} ${ladderEn} Change that layer to this path, or remove it so the file applies${envWins ? ` (in this environment, dropping ${env!.name} is usually simpler than rewriting it)` : ''}. ${verifyEn}`,
+    }
+  }
+  // A pin in the file that names something else: the file beats the global
+  // config, so the line is the right seat for the fix — but it must be
+  // corrected rather than added a second time.
+  if (pin !== null && pin.honoured && !envWins) {
+    return {
+      zh: `profile 的 pnpm-workspace.yaml 里写的是 storeDir: '${pin.path}'，但 node_modules 记录的是上面第一个路径——两处不一致，pnpm 会按文件里的走，于是继续对不上。把这一行改成记录里的那个路径：\n\n  ${paste}\n\n${verifyZh}`,
+      en: `the profile's pnpm-workspace.yaml pins storeDir: '${pin.path}' while node_modules records the first path above, so pnpm follows the file and still disagrees with the record. Change that line to the recorded path:\n\n  ${paste}\n\n${verifyEn}`,
+    }
+  }
+  // The file pins something in a spelling this pnpm does not read.
+  if (pin !== null && !pin.honoured) {
+    return {
+      zh: `profile 的 pnpm-workspace.yaml 里写的是 kebab 写法 store-dir: '${pin.path}'——pnpm **不认这个键**（它只在 stderr 留一行 WARN，然后当作没写，pnpm 11.28 实测），所以现在解析到的还是 ${wantedZh}。改成驼峰写法（单引号，Windows 路径在双引号里会被当成转义）：\n\n  ${paste}\n\n${envWins ? `另外，${env!.name}=${env!.value} 的优先级比这个文件更高，它还在的时候这一行同样不起作用。` : ''}${verifyZh}`,
+      en: `the profile's pnpm-workspace.yaml spells it the kebab way, store-dir: '${pin.path}' — a key this pnpm does **not** read (it prints one WARN to stderr and behaves as if the line were absent; measured on 11.28.5), so pnpm still resolves ${wantedEn}. Use the camelCase key with single quotes (a Windows path in double quotes is read as escape sequences):\n\n  ${paste}\n\n${envWins ? `Also, ${env!.name}=${env!.value} outranks this file, so the line still would not apply while it is set. ` : ''}${verifyEn}`,
+    }
+  }
+  // Nothing pinned yet: the ordinary case. When the environment is what pnpm
+  // obeys, that is the layer to change — the file loses to it unconditionally.
+  if (envWins) {
+    return {
+      zh: `现在生效的是**环境变量**${envZh}，它比 profile 的 pnpm-workspace.yaml 优先——文件里的 storeDir 写了也会被它压住，所以改那个文件没有任何作用。要改的是这一层：把 ${env!.name} 指向上面第一个路径，或者去掉它（让 pnpm 回到全局配置 / 默认位置），然后再验证。${ladderZh}${verifyZh}`,
+      en: `the store in effect comes from **the environment**${envEn}, which outranks the profile's pnpm-workspace.yaml — a storeDir written there is overridden, so editing that file cannot work. Change this layer instead: point ${env!.name} at the first path above, or remove it (letting pnpm fall back to the global config / default), then verify. ${ladderEn}${verifyEn}`,
+    }
+  }
+  return {
+    zh: `持久的修法：把**记录里的那个** store 写进 profile 的 pnpm-workspace.yaml，顶层、驼峰、单引号（Windows 路径在双引号里会被当成转义，整份文件会读不了）：\n\n  ${paste}\n\n加完不用重装任何东西——包本来就在那个 store 里，直接重试即可（dsh 正在运行可能占用文件，必要时先退出 dsh）。${verifyZh}如果那个路径其实已经不存在了（盘换了、目录被删），写它只会把 profile 钉在一个空 store 上，那就只能改用 pnpm 现在解析出的这个（包要重新下载）。`,
+    en: `durable fix: write the store from the RECORD into the profile's pnpm-workspace.yaml, top level, camelCase, single quotes (a Windows path in double quotes is read as escape sequences and the whole file fails to parse):\n\n  ${paste}\n\nNothing has to be reinstalled — the packages are already in that store, so just retry (stop dsh first if it holds the files open). ${verifyEn}If that path no longer exists (the drive changed, the directory was deleted), pinning it would tie the profile to an empty store — adopt the store pnpm now resolves instead (every package is downloaded again).`,
+  }
+}
+
+/** The DSH version the host's own rejection line names, or null when it is absent. */
+function hostVersionInRejection(output: string): string | null {
+  return /is incompatible with dsh ([0-9][0-9A-Za-z.+-]*)/.exec(output)?.[1] ?? null
+}
+
+/**
+ * Read only the publication timestamp immediately following "was published at".
+ * The cutoff later in a pnpm refusal is a different timestamp; an invalid
+ * calendar date is not evidence of a publication time either.
+ */
+export function parseReleaseAgePublicationTime(suffix: string): number | null {
+  const time = /^[ \t]*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)(?=\s|,|$)/.exec(suffix)?.[1]
+  return strictPublishTime(time)
+}
+
+/**
+ * Diagnostic evidence only: every named refusal must carry a usable publication
+ * time. A timestamp for the cutoff (or a different entry) does not establish
+ * the publication time of the refused release.
+ */
+export function releaseAgePublicationTimesKnown(output: string): boolean {
+  const entries = [...output.matchAll(/^[ \t]*(?:@[^/\s@]+\/)?[^@\s/]+@\d[^\s]*[ \t]+was published at\b([^\r\n]*)/gim)]
+  return entries.length > 0 && entries.every(entry => parseReleaseAgePublicationTime(entry[1] ?? '') !== null)
+}
+
+/**
+ * Which side of its declared range the host actually sits on (#1210).
+ *
+ * The host's line carries both facts this needs: the version it rejected
+ * against, and `requirements {...}` — the ranges it evaluated. Direction comes
+ * from {@link classifyPeer}, the same predicate the pre-flight uses, so the
+ * dialog and the pre-flight cannot disagree about which side is behind.
+ *
+ * null means "not provable from this text" — an unparseable range, no version,
+ * or declarations pointing opposite ways. Callers must then name no direction
+ * rather than assume the one the branch was originally written for.
+ */
+function rejectedSide(output: string): 'host-too-old' | 'plugin-too-old' | null {
+  const host = hostVersionInRejection(output)
+  const raw = /requirements (\{[^}]*\})/.exec(output)?.[1] ?? ''
+  if (host === null || raw === '') return null
+  let declared: unknown
+  try {
+    declared = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (declared === null || typeof declared !== 'object' || Array.isArray(declared)) return null
+  const sides = new Set<'host-too-old' | 'plugin-too-old'>()
+  for (const [key, value] of Object.entries(declared as Record<string, unknown>)) {
+    if (typeof value !== 'string' || value.trim() === '') continue
+    const verdict = classifyPeer('', key, value, host, false)
+    if (verdict.kind === 'risk') {
+      sides.add(verdict.risk.direction === 'belowMin' ? 'host-too-old' : 'plugin-too-old')
+    } else if (verdict.kind === 'warning' && verdict.warning.reason === 'aboveMax') {
+      // A `^` / `~` ceiling the author never wrote still names the line the
+      // host has left behind; the host is above it either way.
+      sides.add('plugin-too-old')
+    }
+  }
+  return sides.size === 1 ? [...sides][0] ?? null : null
+}
+
 export function classifyPnpmFailure(output: string, exitCode?: number | null, context?: PnpmFailureContext): PnpmFailure | null {
   // #817: the host's silence watchdog (@deepseek-ai/dsh-plugin-manager,
   // `idleTimeoutMs`, 10 minutes by default) killed pnpm. Checked first: it is
@@ -368,6 +642,27 @@ export function classifyPnpmFailure(output: string, exitCode?: number | null, co
   // a repair that goes wrong here leaves a profile in worse shape than the
   // clear error it replaced. The paths are in the message; the choice is
   // the user's.
+  //
+  // Measured on pnpm 11.28.5 (2026-11), for the #1100 report, the layer order
+  // that advice depends on
+  // (a scratch workspace and `pnpm store path`, each layer set alone and then
+  // against the others, because the previous sentence had not been re-checked
+  // since #715 and #244 were filed):
+  //   --store-dir  >  PNPM_CONFIG_STORE_DIR  >  pnpm-workspace.yaml `storeDir`
+  //                >  the global npmrc `store-dir`  >  the default.
+  // Three things follow, and the message now states them instead of assuming
+  // the middle layer is always the one that decides:
+  // - the camelCase key IS honoured (#715), the kebab `store-dir` is NOT:
+  //   pnpm prints `…ignored because they are not written in camelCase` on
+  //   stderr and resolves exactly as if the line were absent;
+  // - an environment variable outranks the profile file, so a user who
+  //   relocated the store that way cannot fix it in the profile at all —
+  //   the advice has to name the variable (storeRelinkAdvice does);
+  // - a project `.npmrc` is ignored, the global one is not, so "the npmrc"
+  //   is the global file and `pnpm config get store-dir` names its value.
+  // Each shape also gets a check the user can run (`pnpm store path`), since
+  // this branch's real-world failure was "I wrote exactly what it said and
+  // the next run failed the same way".
   if (output.includes('ERR_PNPM_UNEXPECTED_STORE')) {
     const ndjson = storesFromNdjson(output)
     // pnpm 12's default reporter wraps long lines, inside the quotes too.
@@ -425,10 +720,22 @@ export function classifyPnpmFailure(output: string, exitCode?: number | null, co
         message: `这个 profile 的 node_modules 是用另一个大版本的 pnpm${named} 建的，而正在跑的这个 pnpm 大版本不同：它会在任何 storeDir 下面再拼自己的版本目录（上面第二个路径末尾那一段），所以**写 storeDir 修不好**，自动回滚也会以同样的方式失败。${detail}\n出路（任选）：\n  1) 用建这份 node_modules 的那个 pnpm 大版本重新执行——${recorded === null ? '版本号写在 profile 的 node_modules/.modules.yaml 里（packageManager）' : `即 pnpm ${recorded}`}，装好后让它排在 PATH 前面；\n  2) 或者留在这个新大版本上，清空 node_modules 重新安装（包会重新下载）。 / this profile's node_modules was built by a different pnpm${named === '' ? '' : ` (${recorded})`} major than the one now running: pnpm appends its own store-version segment under whatever storeDir says (the second path above ends with it), so **writing storeDir cannot fix this**, and the automatic rollback fails the same way.${detail}\nTwo ways out: 1) run the pnpm major that built this node_modules — ${recorded === null ? 'its version is recorded in the profile’s node_modules/.modules.yaml (packageManager)' : `pnpm ${recorded}`} — with it ahead of the current one on PATH; or 2) stay on the new major and reinstall node_modules from scratch (every package is downloaded again).`,
       }
     }
+    // The paths pnpm names are the whole diagnosis, so when its wording
+    // changes and they cannot be read, say so instead of inventing them — and
+    // still leave the reader with the key (`storeDir`) and the check
+    // (`pnpm store path`), because an unreadable path is not a missing remedy.
+    if (linked === undefined) {
+      return {
+        code: 'unexpected-store',
+        recoverable: false,
+        message: `这个 profile 的 node_modules 链接到的 pnpm store，和 pnpm 现在解析出的 store 不是同一个，pnpm 因此拒绝这个 profile 的所有安装与卸载。这次没能从 pnpm 的输出里读出两个路径（它的措辞变了），请按上面的原文核对。修法是在 profile 的 pnpm-workspace.yaml 里用驼峰 \`storeDir\` 指定记录里的那个 store（单引号），改完用 \`pnpm store path\` 验证；注意环境变量 PNPM_CONFIG_STORE_DIR 比这个文件优先，而 kebab 写法 \`store-dir\` 会被 pnpm 忽略。\`pnpm install --store-dir\` 不是修复。 / this profile's node_modules is linked to a different pnpm store than the one pnpm now resolves, so pnpm refuses every install and uninstall for it. This time the two paths could not be read from pnpm's output (its wording changed) — check the text above. The fix is to name the recorded store in the profile's pnpm-workspace.yaml under the camelCase key \`storeDir\` (single-quoted), then verify with \`pnpm store path\`; note that the environment variable PNPM_CONFIG_STORE_DIR outranks that file, and the kebab spelling \`store-dir\` is ignored. \`pnpm install --store-dir\` is not a fix.`,
+      }
+    }
+    const advice = storeRelinkAdvice(linked, wanted, context?.profileDirectory)
     return {
       code: 'unexpected-store',
       recoverable: false,
-      message: `这个 profile 的 node_modules 链接到的 pnpm store，和 pnpm 现在解析出的 store 不是同一个，pnpm 因此拒绝这个 profile 的所有安装与卸载。典型触发是把 $DSH_HOME 迁到另一个挂载点：迁盘前建的 node_modules 记着旧盘上的 store，而 pnpm 会按新的挂载点自动改选一个（#244 的另一种触发，见 #715）。${detail}\n持久的修法：把**记录里的那个** store 写进 profile 的 pnpm-workspace.yaml（顶层、驼峰）：\n\n  storeDir: <上面第一个路径>\n\n加完不用重装任何东西——包本来就在那个 store 里，直接重试即可（dsh 运行时可能占用文件，必要时先退出 dsh）。\n注意 \`pnpm install --store-dir <路径>\` **不是修复**：它只对那一次命令生效，也不会改写 node_modules/.modules.yaml 里的记录，所以下一条命令会报同样的错（pnpm 11.7 与 11.22 实测）。\n想改用 pnpm 现在解析出的那个 store 也行，但那要求清空并重装整个 node_modules（包全部重新下载），代价由你决定。 / this profile's node_modules is linked to a different pnpm store than the one pnpm now resolves, so pnpm refuses every install and uninstall for it. The usual trigger is moving $DSH_HOME to another mount point: a node_modules built before the move records the old disk's store while pnpm re-selects one for the new mount.${detail}\nDurable fix: write the store from the RECORD into the profile's pnpm-workspace.yaml (top level, camelCase):\n\n  storeDir: <the first path above>\n\nNothing has to be reinstalled — the packages are already in that store — so just retry (stop dsh first if files are locked).\nNote that \`pnpm install --store-dir <path>\` is NOT a fix: it applies to that one command and does not rewrite the record in node_modules/.modules.yaml, so the next command fails exactly the same way (measured on pnpm 11.7 and 11.22).\nSwitching to the store pnpm now resolves is also possible, but it requires purging and reinstalling the whole node_modules (every package re-downloaded) — your call, not the market's.`,
+      message: `这个 profile 的 node_modules 链接到的 pnpm store，和 pnpm 现在解析出的 store 不是同一个，pnpm 因此拒绝这个 profile 的所有安装与卸载。典型触发是把 $DSH_HOME 或 pnpm 的 store 移到另一个盘：搬迁前建的 node_modules 记着旧盘上的 store，而 pnpm 会按新位置另选一个（#244 的另一种触发，见 #715）。${detail}\n${advice.zh}\n注意 \`pnpm install --store-dir <路径>\` **不是修复**：它只对那一次命令生效，也不会改写 node_modules/.modules.yaml 里的记录，所以下一条命令会报同样的错（pnpm 11.7 与 11.22 实测）。想改用 pnpm 现在解析出的那个 store 也行，但那要求清空并重装整个 node_modules（包全部重新下载），代价由你决定。 / this profile's node_modules is linked to a different pnpm store than the one pnpm now resolves, so pnpm refuses every install and uninstall for it. The usual trigger is moving $DSH_HOME or the pnpm store to another drive: a node_modules built before the move records the old disk's store while pnpm selects one for the new location (the other trigger for #244, see #715).${detail}\n${advice.en}\nNote that \`pnpm install --store-dir <path>\` is NOT a fix: it applies to that one command and does not rewrite the record in node_modules/.modules.yaml, so the next command fails exactly the same way (measured on pnpm 11.7 and 11.22). Switching to the store pnpm now resolves is also possible, but it requires purging and reinstalling the whole node_modules (every package re-downloaded) — your call, not the market's.`,
     }
   }
   // #367: pnpm verifies every tarball resolution in the lockfile before it
@@ -583,7 +890,9 @@ export function classifyPnpmFailure(output: string, exitCode?: number | null, co
     return {
       code: 'release-age-violation',
       recoverable: false,
-      message: '这个 profile 里有一个刚发布不久的插件版本，pnpm 的安全等待期检查因此拒绝了本次改动（即使改的是别的插件）。市场已自动放行重试一次；若仍看到本条，请导出日志反馈 / a recently-published plugin version in this profile trips pnpm\'s fresh-release safety check, blocking any change (even to other plugins); the market retries once with a one-shot bypass — if you still see this, export the log and report it',
+      message: releaseAgePublicationTimesKnown(output)
+        ? 'pnpm 报告有版本还在新版本等待期内，本次改动被拒绝。等安全等待期结束后再试；若仍失败，请导出日志反馈 / pnpm reports a release is still inside the fresh-release wait and refused this change. Try again after the safety wait; if it still fails, export the log for troubleshooting'
+        : 'pnpm 的安全等待期校验未通过，本次改动被拒绝。发布时间信息可能缺失，仅等待不一定能解决。请导出日志反馈 / pnpm could not verify the safety wait and refused this change. Publication time may be missing; waiting alone may not help. Export the log for troubleshooting',
     }
   }
   // DSH 0.2.1 enforces the compatibility gate ITSELF, at install time, in the
@@ -594,10 +903,41 @@ export function classifyPnpmFailure(output: string, exitCode?: number | null, co
   // market failure (#404's question, answered by the host).
   if (output.includes('dsh: installation rejected:') && /is incompatible with dsh \d/.test(output)) {
     const requirement = /requirements (\{[^}]*\})/.exec(output)?.[1] ?? ''
+    // #1210: which SIDE of the range the host sits on decides what the user can
+    // do about it, and both sides land in this one branch. The old text named
+    // one direction only ("needs a newer DSH"), so a release whose ceiling is
+    // BELOW the running host — @anionex/dsh-vision-toolkit capping at
+    // 0.2.2-rc.2 on a 0.2.2-rc.3 host — told the reader to upgrade a host that
+    // was already ahead, and pointed the report at the host instead of the
+    // plugin. Direction comes from the same predicate the pre-flight uses
+    // (`classifyPeer` → belowMin/aboveMax), not from a second one written here.
+    const exemption = '确实要装这一个，需要先在宿主的插件管理器（或 dsh 的 allow-version）里为这个具体版本授权，再重试'
+    const exemptionEn = 'to install this exact one anyway, grant the host\'s exact-version exemption for it first (plugin manager, or dsh\'s allow-version) and retry'
+    const declared = requirement === '' ? '' : `（它声明的需求：${requirement}）`
+    const declaredEn = requirement === '' ? '' : ` (it declares ${requirement})`
+    const side = rejectedSide(output)
+    if (side === 'plugin-too-old') {
+      const host = hostVersionInRejection(output) ?? '当前版本'
+      return {
+        code: 'host-incompatible-install',
+        recoverable: false,
+        message: `这个插件的兼容上界低于当前运行的 DSH ${host}，宿主在安装时自己拒绝了${declared}——是插件还没适配这个宿主版本，不是宿主落后。等插件发布覆盖 ${host} 的新版本，或改装一个仍覆盖它的旧版插件；${exemption} / this plugin's compatible ceiling is below the running DSH ${host}, and the HOST refused the install itself${declaredEn} — the plugin has not caught up with this host line, the host is not behind. Wait for a plugin release that covers ${host}, or install an older plugin version that still does; ${exemptionEn}`,
+      }
+    }
+    if (side === 'host-too-old') {
+      return {
+        code: 'host-incompatible-install',
+        recoverable: false,
+        message: `这个版本要求的 DSH 比当前运行的新，宿主在安装时自己拒绝了${declared}。换一个兼容的版本即可；${exemption} / this release needs a newer DSH than the one running, and the HOST refused the install itself${declaredEn} — not the market's check. Pick a compatible version; ${exemptionEn}`,
+      }
+    }
+    // Neither side is provable from the host's own text (an unparseable range,
+    // several declarations pointing opposite ways, or a rejection the two
+    // bounds do not explain). Keep the facts and name no direction.
     return {
       code: 'host-incompatible-install',
       recoverable: false,
-      message: `这个版本要求的 DSH 比当前运行的新，宿主在安装时自己拒绝了${requirement === '' ? '' : `（它声明的需求：${requirement}）`}。换一个兼容的版本即可；确实要装这一个，需要先在宿主的插件管理器（或 dsh 的 allow-version）里为这个具体版本授权，再重试 / this release needs a newer DSH than the one running, and the HOST refused the install itself${requirement === '' ? '' : ` (it declares ${requirement})`} — not the market's check. Pick a compatible version; to install this exact one anyway, grant the host's exact-version exemption for it first (plugin manager, or dsh's allow-version) and retry`,
+      message: `宿主在安装时以「与当前运行的 DSH 不兼容」为由拒绝了${declared}。换一个兼容的版本即可；${exemption} / the HOST refused the install as incompatible with the running DSH${declaredEn} — not the market's check. Pick a compatible version; ${exemptionEn}`,
     }
   }
   // #69: pnpm >= 10 blocks dependency build scripts by default. The install
@@ -661,6 +1001,28 @@ export function classifyPnpmFailure(output: string, exitCode?: number | null, co
       message: 'git 无法在无人值守的情况下完成 SSH 认证。如果你的 SSH key 设了密码，请用 ssh-agent（ssh-add），或自己设置 GIT_SSH_COMMAND 指向你的命令，市场不会覆盖它。 / git could not complete SSH authentication unattended. If your SSH key has a passphrase, use ssh-agent (ssh-add), or set GIT_SSH_COMMAND to your own command — the market leaves yours alone.',
     }
   }
+  // #1090: git exited 128 because the remote could not be reached over the
+  // configured proxy or network. Classify it directly so the update route does
+  // not bury the cause behind an unrelated rollback-unavailable warning, and
+  // keep `recoverable: false` so an unreachable local proxy is not blindly
+  // retried as a transient npm hiccup.
+  if (/fatal:\s+unable to access/i.test(output)) {
+    const gitNetwork = parseGitNetworkFailure(withDecodedPnpmDiagnostics(output))
+    if (gitNetwork !== null) {
+      const zhHost = gitNetwork.host === undefined ? '' : `（${gitNetwork.host}）`
+      const enHost = gitNetwork.host === undefined ? '' : ` (${gitNetwork.host})`
+      const message = gitNetwork.viaProxy
+        ? gitNetwork.proxy !== undefined
+          ? `git 无法连接远程仓库${zhHost}：通过代理 ${gitNetwork.proxy} 连接失败，可能是本机代理未启动或地址不可用。请检查代理或网络设置后重试 / git could not reach the remote repository${enHost}: connecting through proxy ${gitNetwork.proxy} failed, likely because the local proxy is not running or is unreachable. Check your proxy or network settings and retry`
+          : `git 无法连接远程仓库${zhHost}：通过代理连接失败，可能是代理未启动、拒绝连接或配置有误。请检查代理或网络设置后重试 / git could not reach the remote repository${enHost}: connecting through the proxy failed, likely because the proxy is not running, refused the connection, or is misconfigured. Check your proxy or network settings and retry`
+        : `git 无法连接远程仓库${zhHost}：网络连接失败或超时。请检查网络连接或代理设置后重试 / git could not reach the remote repository${enHost}: the network connection failed or timed out. Check your network or proxy settings and retry`
+      return {
+        code: 'git-network-failed',
+        recoverable: false,
+        message,
+      }
+    }
+  }
   if (output.includes('ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED')) {
     return {
       code: 'git-prepare-not-allowed',
@@ -704,7 +1066,26 @@ export function classifyPnpmFailure(output: string, exitCode?: number | null, co
     // tell "this mirror has not synced that release" from a ghost entry — but
     // a `.tgz` file name is not something the user can look up in their
     // package.json, so the sentence names the package in the path above it.
-    const shown = pkg === undefined || !/\.tgz$/u.test(pkg) ? pkg : tarballOwner(output) ?? pkg
+    const owner = pkg === undefined || !/\.tgz$/u.test(pkg) ? undefined : tarballOwner(output)
+    const shown = owner ?? pkg
+    // A 404 for the DOWNLOAD of a version the registry's document lists is a
+    // mirror that has the release's metadata but not its file yet — the
+    // Tencent mirror, an hour after dshmarket 1.81.1 was published, refused
+    // the market's own update this way. A ghost entry 404s on the package
+    // document instead. "Delete that line from package.json" is the wrong
+    // advice here: for the market it would delete the market. Same code, so
+    // every recovery that keys on `fetch-404` still runs.
+    const tarballVersion = owner === undefined || pkg === undefined
+      ? undefined
+      : pkg.slice(owner.slice(owner.lastIndexOf('/') + 1).length + 1, -'.tgz'.length) || undefined
+    if (owner !== undefined && tarballVersion !== undefined) {
+      return {
+        code: 'fetch-404',
+        recoverable: false,
+        pkg,
+        message: `当前下载线路暂时拿不到 ${owner} ${tarballVersion} 的安装包。常见原因是线路还没同步刚发布的版本，不是你这边的问题。请过一会儿再试；若下载区域是中国大陆，也可改成「全球」后再试 / this download route cannot serve the package file for ${owner} ${tarballVersion} yet. Usually the route has not synced a just-published release; nothing on your side is wrong. Try again in a while; if Download region is China mainland, you can also switch it to Global and retry`,
+      }
+    }
     const zh = shown === undefined ? '' : `（${shown}）`
     const en = shown === undefined ? '' : ` (${shown})`
     return {
@@ -820,7 +1201,7 @@ export function classifyPnpmFailure(output: string, exitCode?: number | null, co
     return {
       code: 'lockfile-broken',
       recoverable: false,
-      message: `profile 的 pnpm-lock.yaml 自相矛盾：有个依赖在 importers 里记着，packages 里却没有它的条目${zh}，pnpm 因此在真正写 node_modules 的那一步拒绝整个命令。先备份一份 pnpm-lock.yaml；在 importers 下删掉这个依赖的那条记录（它的名字、specifier、version 三行），再在 profile 目录里执行 pnpm install --no-frozen-lockfile --lockfile-only，然后重试。不要用 pnpm 提示的 --fix-lockfile：在 12.x 上它修不好这种状态（11.x 上能修，所以那条提示只在 12.x 的 help 里出现，照它走会把 12.x 用户送到一条一定失败的命令上）。不要删掉整个 pnpm-lock.yaml，那会把其余插件的版本一起重新解析（#808） / this profile\'s pnpm-lock.yaml contradicts itself: a dependency is recorded in importers but has no entry under packages${en}, so pnpm refuses the whole command at the step that actually writes node_modules. Back up pnpm-lock.yaml first; remove that dependency\'s record from importers (its name, specifier and version lines); then run pnpm install --no-frozen-lockfile --lockfile-only in the profile directory and retry. Do not use the --fix-lockfile that pnpm itself suggests: on 12.x it does not repair this state (it does on 11.x, which is why that suggestion only appears in 12.x\'s help, and following it sends a 12.x user to a command that always fails). Do not delete the whole pnpm-lock.yaml either: that re-resolves every other plugin\'s version too (#808)`,
+      message: `profile 的 pnpm-lock.yaml 自相矛盾：有个依赖在 importers 里记着，packages 里却没有它的条目${zh}，pnpm 因此在真正写 node_modules 的那一步拒绝整个命令。先备份一份 pnpm-lock.yaml；可以在 profile 目录先尝试 pnpm install --fix-lockfile，或在 importers 下删掉这个依赖的那条记录（它的名字、specifier、version 三行）再执行 pnpm install --no-frozen-lockfile --lockfile-only。修完后请再跑一次 pnpm install --frozen-lockfile 确认锁文件已恢复一致（--lockfile-only 退出 0 本身不算修好），然后重试。不要删掉整个 pnpm-lock.yaml，那会把其余插件的版本一起重新解析（#808） / this profile's pnpm-lock.yaml contradicts itself: a dependency is recorded in importers but has no entry under packages${en}, so pnpm refuses the whole command at the step that actually writes node_modules. Back up pnpm-lock.yaml first; try pnpm install --fix-lockfile in the profile directory, or remove that dependency's record from importers (its name, specifier and version lines) and run pnpm install --no-frozen-lockfile --lockfile-only. Verify the repair with pnpm install --frozen-lockfile afterward (a 0 exit from --lockfile-only alone does not prove the lockfile is consistent), then retry. Do not delete the whole pnpm-lock.yaml either: that re-resolves every other plugin's version too (#808)`,
     }
   }
   // #786 follow-up: pnpm could not replace one of the profile's own files —
@@ -931,6 +1312,17 @@ export function classifyPnpmFailure(output: string, exitCode?: number | null, co
         code: 'transient-network',
         recoverable: false,
         message: '中国大陆下载线路在拉这个安装包时被断开了。再走同一条线路通常没用。打开设置，把「下载区域」改成「全球」，然后再装一次 / the China mainland download route was interrupted while fetching this package. Trying the same route again usually will not help. Open Settings, switch Download region to Global, and install again',
+      }
+    }
+    // #1325: a Release asset is handed to pnpm as the entry's own URL, so the
+    // download goes to github.com directly even when the region has proxies.
+    // A transient failure here is therefore not fixed by another attempt on
+    // the same route; say what the next step actually is.
+    if (isGithubReleaseAssetDownload(output)) {
+      return {
+        code: 'transient-network',
+        recoverable: false,
+        message: '下载这个插件的安装包时没能连上 github.com。这个包放在 GitHub Release 上，pnpm 会按条目里的原地址直连下载，市场的下载区域不参与这一步。请换一个能访问 GitHub 的网络，或稍后再试。 / could not reach github.com while downloading this plugin\'s package. The package lives on a GitHub Release, and pnpm downloads it from the entry\'s original address directly — the market\'s Download region does not cover this step. Use a network that can reach GitHub, or try again later.',
       }
     }
     return {

@@ -8,11 +8,12 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { load } from 'js-yaml'
-import { hotMount, hotUnmount, listHotMounts, mountClientOnlyDeps, parseSimplePatch, resolveProfileEntry } from '../src/hot.ts'
+import { bundleDeclaredDependencyOwners, hotMount, hotUnmount, listHotMounts, mountClientOnlyDeps, parseSimplePatch, patchBlockerReason, resetHotState, resolveProfileEntry, scanPatch } from '../src/hot.ts'
 import { configurePersistentLog, readPersistentLog } from '../src/log.ts'
 
 // The harness-vendored Include class is not importable in the unit lane;
@@ -20,6 +21,7 @@ import { configurePersistentLog, readPersistentLog } from '../src/log.ts'
 vi.mock('@deepseek-ai/cordis-plugin-include', () => ({
   Include: class {
     write(): void {}
+    entries(): [] { return [] }
     import(name: string): unknown { return { name, apply: () => {} } }
   },
 }))
@@ -34,6 +36,33 @@ function clientOnlyPkg(dir: string, name: string): void {
 
 afterEach(async () => {
   for (const name of listHotMounts()) await hotUnmount(name)
+})
+
+describe('resetHotState (the market reloads itself in-process)', () => {
+  it('forgets mounts whose trees went down with the instance that owned them', async () => {
+    // The trees hang off the market's own instance; the tables are module
+    // state a reload may keep. A stale table makes the next instance believe
+    // a plugin is mounted that is not, and "switch off" dispose a dead handle.
+    const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-'))
+    const name = 'dsh-test-reset-state'
+    try {
+      const pkg = join(dir, 'node_modules', name)
+      mkdirSync(pkg, { recursive: true })
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name }))
+      writeFileSync(join(pkg, 'cordis.patch.yml'), `- insert:\n    - id: main\n      name: ${name}\n`)
+      expect((await hotMount(ctx, dir, name)).ok).toBe(true)
+      expect(listHotMounts()).toContain(name)
+
+      resetHotState()
+      expect(listHotMounts()).toEqual([])
+      expect(await hotUnmount(name)).toBe(false)
+      expect((await hotMount(ctx, dir, name)).ok).toBe(true)
+      expect(listHotMounts()).toContain(name)
+    } finally {
+      await hotUnmount(name)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('hotMount finds a patch the package declares in a subdirectory (#646)', () => {
@@ -76,6 +105,25 @@ describe('hotMount finds a patch the package declares in a subdirectory (#646)',
       const result = await hotMount(ctx, dir, 'root-patch')
       expect(result.ok).toBe(true)
     } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not hot-mount a component the profile keeps disabled (#1150)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-'))
+    const name = 'dsh-test-component-hold'
+    try {
+      const pkg = join(dir, 'node_modules', name)
+      mkdirSync(pkg, { recursive: true })
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name }))
+      writeFileSync(join(pkg, 'cordis.patch.yml'),
+        `- insert:\n    - id: main\n      name: ${name}\n    - id: extra\n      name: ${name}/extra\n`)
+      const plugin = vi.fn((_plugin: unknown, _config: { path: string }) => ctx.plugin())
+      expect((await hotMount({ plugin }, dir, name, new Set(['extra']))).ok).toBe(true)
+      const config = plugin.mock.calls[0]![1]
+      expect(load(readFileSync(fileURLToPath(config.path), 'utf8'))).toEqual([{ id: 'mkt-main', name }])
+    } finally {
+      await hotUnmount(name)
       rmSync(dir, { recursive: true, force: true })
     }
   })
@@ -142,10 +190,10 @@ describe('hotMount reads every declared patch file (#792)', () => {
       const result = await hotMount(ctx, dir, 'quoted-carrier')
       expect(result.ok).toBe(true)
       // The mocked Include never parses the generated YAML.
-      expect(mountedRows(dir)).toContain("o''k-")
+      expect(mountedRows(dir)).toContain("it''s-quoted")
       expect(load(mountedRows(dir))).toEqual([{
         id: "mkt-it's-quoted",
-        name: resolveProfileEntry(dir, name),
+        name,
       }])
     } finally {
       for (const mounted of listHotMounts()) await hotUnmount(mounted)
@@ -328,6 +376,42 @@ describe('mountClientOnlyDeps vs packages the bundle layer already mounts (#1137
     }
   })
 
+  it('finds an official bundle in the host installation, where a plain dsh web keeps it (#1137)', async () => {
+    // Reported on a global npm install: the profile's node_modules holds only
+    // a few linked packages, and `@deepseek-ai/dsh-web-app` lives under the
+    // dsh package itself. Looking only in the profile read it as an empty
+    // bundle, so the warning came back exactly as before.
+    const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-'))
+    const host = mkdtempSync(join(tmpdir(), 'dshm-host-'))
+    try {
+      writeFileSync(join(host, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.0' }))
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({
+        dependencies: {
+          '@deepseek-ai/dsh-client-connection': 'link:../host/node_modules/@deepseek-ai/dsh-client-connection',
+          'dsh-free-plugin': '^1.0.0',
+        },
+        dsh: { profile: { bundles: ['@deepseek-ai/dsh-web-app'] } },
+      }))
+      clientOnlyPkg(dir, '@deepseek-ai/dsh-client-connection')
+      clientOnlyPkg(dir, 'dsh-free-plugin')
+      // The bundle exists ONLY under the host, never under the profile.
+      bundlePkg(host, '@deepseek-ai/dsh-web-app',
+        "- id: connection\n  name: '@deepseek-ai/dsh-client-connection'\n  inject: [webStartup]\n")
+
+      const mounted = await mountClientOnlyDeps(ctx, dir, host)
+      expect(mounted).not.toContain('@deepseek-ai/dsh-client-connection')
+      expect(mounted).toContain('dsh-free-plugin')
+      // And with no host to look in, the old behaviour stands: the bundle is
+      // unreadable, so the shim is still mounted rather than silently dropped.
+      for (const name of listHotMounts()) await hotUnmount(name)
+      const without = await mountClientOnlyDeps(ctx, dir, null)
+      expect(without).toContain('@deepseek-ai/dsh-client-connection')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(host, { recursive: true, force: true })
+    }
+  })
+
   it('reads the declared patch file, and does not count a commented-out row', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-'))
     try {
@@ -348,6 +432,46 @@ describe('mountClientOnlyDeps vs packages the bundle layer already mounts (#1137
       expect(mounted).toContain('dsh-commented-plugin')
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('bundleDeclaredDependencyOwners (#1367)', () => {
+  it('names the bundle that declares a package its patch never mounts', () => {
+    // `dsh-client-ui-dockkit` is a plain dependency of `@deepseek-ai/dsh-web-app`:
+    // no row names it, and the bundle itself lives in the host installation,
+    // so a profile-local owner scan cannot answer "who asked for this". The
+    // installed list then keeps a card reading "installed, not active" for a
+    // library the host needs.
+    const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-'))
+    const host = mkdtempSync(join(tmpdir(), 'dshm-host-'))
+    try {
+      writeFileSync(join(host, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.0' }))
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({
+        dependencies: { '@deepseek-ai/dsh-client-ui-dockkit': '^1.0.0' },
+        dsh: { profile: { bundles: ['@deepseek-ai/dsh-web-app'] } },
+      }))
+      // Only the host holds the bundle, as a plain `dsh web` profile does.
+      const root = join(host, 'node_modules', '@deepseek-ai', 'dsh-web-app')
+      mkdirSync(root, { recursive: true })
+      writeFileSync(join(root, 'package.json'), JSON.stringify({
+        name: '@deepseek-ai/dsh-web-app',
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+        dependencies: { '@deepseek-ai/dsh-client-ui-dockkit': '^1.0.0' },
+      }))
+      writeFileSync(join(root, 'cordis.patch.yml'),
+        "- insert:\n    - id: web-app\n      name: '@deepseek-ai/dsh-web-app'\n")
+
+      const owners = bundleDeclaredDependencyOwners(dir, ['@deepseek-ai/dsh-web-app'], host)
+      expect(owners.get('@deepseek-ai/dsh-client-ui-dockkit')).toBe('@deepseek-ai/dsh-web-app')
+      // A bundle that depends on itself is not its own owner; the profile
+      // composed it, so it stays the user's to toggle.
+      expect(owners.get('@deepseek-ai/dsh-web-app')).toBeUndefined()
+      // Nothing to read means nothing hidden: the old behaviour stands.
+      expect(bundleDeclaredDependencyOwners(dir, ['@deepseek-ai/dsh-web-app'], null).size).toBe(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+      rmSync(host, { recursive: true, force: true })
     }
   })
 })
@@ -530,8 +654,87 @@ describe('parseSimplePatch — hot-mountable or restart-only', () => {
 })
 
 /**
- * Hot-mount rows must reach the loader as absolute file:// URLs resolved
- * against the profile the package was installed into.
+ * #1382: two residual faults in the five shapes #1145 split the restart
+ * reason into — both are about the KEY and VALUE, not about the shape:
+ *
+ * 1. A row that overrides an existing entry (`- id: X` at column 0) carries
+ *    every field an insert row does, `name` included. The scan matched the
+ *    top-level id, then read the `name:` line under it as an unknown key
+ *    (`pending` is null for an override row), so the reason named `name` as
+ *    "a row beyond plain inserts" — for a patch whose real blocker was the
+ *    `disabled` / `config` line right below it.
+ * 2. `disabled: false` (and `enabled: true`) — a row the patch explicitly
+ *    LEAVES ON — got the sentence written for a switched-off row ("that row
+ *    stays off"). The scan recorded the key and never read the value, so the
+ *    reason contradicted the package's actual behaviour.
+ *
+ * Both made the wording depend on line order: swap `name` and `disabled` and
+ * the same file produced a different, opposite verdict.
+ */
+describe('restart reason reads the key and the value of a patch row (#1382)', () => {
+  const rows = (...lines: string[]): string => lines.join('\n')
+
+  /** dsh-scrapling's shipped patch: one override row, no insert list. */
+  const overrideRow = (order: 'name-first' | 'disabled-first'): string => order === 'name-first'
+    ? rows(
+        '- id: skill-filesystem',
+        "  name: '@deepseek-ai/dsh-skill-filesystem'",
+        '  disabled: false',
+        '  config:',
+        '    bundledSkillDir: !!js process.getBuiltinModule("node:url").fileURLToPath(new URL("node_modules/dsh-scrapling/skills", baseUrl))',
+      )
+    : rows(
+        '- id: skill-filesystem',
+        '  disabled: false',
+        "  name: '@deepseek-ai/dsh-skill-filesystem'",
+        '  config:',
+        '    bundledSkillDir: !!js process.getBuiltinModule("node:url").fileURLToPath(new URL("node_modules/dsh-scrapling/skills", baseUrl))',
+      )
+
+  const reasonOf = (patch: string): string => {
+    const scan = scanPatch(patch)
+    return scan.blocker === null ? '' : patchBlockerReason(scan.blocker, scan.key, scan.off)
+  }
+
+  it('does not blame the name field of a row that overrides an existing entry', () => {
+    const scan = scanPatch(overrideRow('name-first'))
+    expect(scan.blocker).not.toBe('other')
+    expect(scan.key).not.toBe('name')
+    expect(reasonOf(overrideRow('name-first'))).not.toContain('name)')
+    // Both field orders describe the same file, so they must say the same thing.
+    expect(reasonOf(overrideRow('name-first'))).toBe(reasonOf(overrideRow('disabled-first')))
+  })
+
+  it('reads a switch row instead of asserting it is off', () => {
+    const off = scanPatch(rows('- id: x', '  disabled: true'))
+    expect(off.blocker).toBe('disabled')
+    expect(off.off).toBe(true)
+    expect(patchBlockerReason('disabled', 'disabled', off.off)).toContain('仍然是关的')
+
+    const on = scanPatch(rows('- id: x', '  disabled: false'))
+    expect(on.blocker).toBe('disabled')
+    expect(on.off).toBe(false)
+    expect(patchBlockerReason('disabled', 'disabled', on.off)).not.toContain('仍然是关的')
+
+    const enabledOn = scanPatch(rows('- id: x', '  enabled: true'))
+    expect(enabledOn.off).toBe(false)
+    expect(patchBlockerReason('disabled', 'enabled', enabledOn.off)).not.toContain('仍然是关的')
+
+    const enabledOff = scanPatch(rows('- id: x', '  enabled: false'))
+    expect(enabledOff.off).toBe(true)
+    expect(patchBlockerReason('disabled', 'enabled', enabledOff.off)).toContain('仍然是关的')
+
+    // An expression is not a value the scan can read: say the shape, nothing else.
+    const expression = scanPatch(rows('- id: x', '  disabled: !!js process.env.OFF'))
+    expect(expression.blocker).toBe('disabled')
+    expect(expression.off).toBeUndefined()
+    expect(patchBlockerReason('disabled', 'disabled', expression.off)).not.toContain('仍然是关的')
+  })
+})
+
+/**
+ * Hot-mount imports must reach the loader as absolute file:// URLs resolved
+ * against the profile, while loader rows keep their package identities.
  *
  * The include tree's base class resolves bare names against the LOADER's own
  * location — the host closure — whose parent walk can never reach
@@ -541,7 +744,7 @@ describe('parseSimplePatch — hot-mountable or restart-only', () => {
  * to a restart the host did not even need: the bundle layer + a composition
  * replay had usually already mounted the plugin.
  */
-describe('resolveProfileEntry — hot-mount rows are anchored at the profile', () => {
+describe('resolveProfileEntry — hot-mount imports are anchored at the profile', () => {
   /** A bundle-plugin package shape: main + lib/index.js on disk (the shape
    * every hot-mountable plugin carries — install validation, which runs
    * before hotMount, requires a checkable entry artifact). */
@@ -552,6 +755,57 @@ describe('resolveProfileEntry — hot-mount rows are anchored at the profile', (
       JSON.stringify({ name, main: 'lib/index.js', dsh: { bundle: { patch: './cordis.patch.yml' } } }))
     writeFileSync(join(pkgDir, 'lib', 'index.js'), 'export default {}')
   }
+
+  /** Exercise the real Include subclass without loading the host runtime. */
+  function importingContext() {
+    const rows: Array<{ id: string; name: string }> = []
+    const imports: unknown[] = []
+    const plugin = (Tree: unknown, config: unknown) => {
+      const options = config as { path: string }
+      const tree = new (Tree as new (...args: unknown[]) => { import(name: string): unknown })({}, options)
+      const input = load(readFileSync(fileURLToPath(options.path), 'utf8')) as Array<{ id: string; name: string }>
+      rows.push(...input)
+      imports.push(...input.map(row => tree.import(row.name)))
+      return { await: () => Promise.resolve(), dispose: () => {} }
+    }
+    return { ctx: { plugin }, rows, imports }
+  }
+
+  it('keeps package identities for the client graph while resolving each profile at import time', async () => {
+    const dirs = [mkdtempSync(join(tmpdir(), "dshm-hot-profile o'k-")), mkdtempSync(join(tmpdir(), 'dshm-hot-other-'))]
+    try {
+      for (const dir of dirs) {
+        for (const name of ['dsh-client-graph-plugin', '@scope/dsh-client-graph-plugin']) {
+          bundlePkg(dir, name)
+          writeFileSync(join(dir, 'node_modules', name, 'cordis.patch.yml'), `- insert:\n    - id: client-host\n      name: ${name}\n`)
+          const b = importingContext()
+          expect((await hotMount(b.ctx, dir, name)).ok).toBe(true)
+          expect(b.rows).toEqual([{ id: 'mkt-client-host', name }])
+          expect(b.imports).toEqual([{ name: pathToFileURL(realpathSync(join(dir, 'node_modules', name, 'lib', 'index.js'))).href, apply: expect.any(Function) }])
+          expect(await hotUnmount(name)).toBe(true)
+        }
+      }
+    } finally {
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('uses the client-only shim before resolving an otherwise importable host artifact', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-shim-'))
+    const name = 'dsh-client-only-artifact'
+    try {
+      clientOnlyPkg(dir, name)
+      writeFileSync(join(dir, 'node_modules', name, 'index.js'), 'throw new Error("host artifact must not run")')
+      const b = importingContext()
+      expect((await hotMount(b.ctx, dir, name)).ok).toBe(true)
+      expect(b.rows[0]?.name).toBe(name)
+      expect(b.imports).toEqual([{ name, apply: expect.any(Function) }])
+      expect(await hotUnmount(name)).toBe(true)
+    } finally {
+      await hotUnmount(name)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 
   it('resolves a bare package name to the profile-installed entry URL', () => {
     const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-'))
@@ -693,6 +947,160 @@ describe('a teardown that never finishes cannot hold the market open (#582)', ()
       expect(await hotUnmount('failing-plugin')).toBe(false)
       await mounted(dir, 'fine-plugin', () => ({ await: () => Promise.resolve(), dispose: () => {} }))
       expect(await hotUnmount('fine-plugin')).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('hotMount records what the host logged while mounting (#1197)', () => {
+  const entryPkg = (dir: string, name: string): void => {
+    mkdirSync(join(dir, 'node_modules', name), { recursive: true })
+    writeFileSync(join(dir, 'node_modules', name, 'package.json'), JSON.stringify({ name }))
+    writeFileSync(join(dir, 'node_modules', name, 'cordis.patch.yml'),
+      `- insert:\n    - id: ${name}-host\n      name: ${name}\n`)
+  }
+
+  /** `LoggerType` → numeric severity, as declared by cordis (`error` lowest). */
+  const levelOf = { error: 0, info: 1, warn: 2, debug: 3 } as const
+
+  interface TestSink {
+    levels?: Record<string, number>
+    export(message: { name?: string; type?: string; args?: unknown[] }): void
+  }
+
+  /**
+   * Stand-in for `LoggerService`, including the dispatch rule that decides
+   * whether a record reaches a sink at all: cordis skips the record when
+   * `(levels[name] ?? levels.default ?? logger.level ?? 1) < record.level`.
+   * Reproducing it here is the point of the test — a sink that never opts
+   * into `warn` looks fine against a sink that is handed records directly.
+   */
+  const hostLogger = (): {
+    logger: { info(): void; warn(): void; exporter(next: TestSink): () => void }
+    record(type: 'error' | 'info' | 'warn', name: string, ...args: unknown[]): void
+    disposed: string[]
+  } => {
+    let sink: TestSink | undefined
+    const disposed: string[] = []
+    return {
+      disposed,
+      logger: {
+        info: () => {},
+        warn: () => {},
+        exporter(next: TestSink) {
+          sink = next
+          return () => { disposed.push('disposed') }
+        },
+      },
+      record(type, name, ...args) {
+        if (sink === undefined) return
+        const level = levelOf[type]
+        const threshold = sink.levels?.[name] ?? sink.levels?.default ?? 1
+        if (threshold < level) return
+        sink.export({ name, type, args })
+      },
+    }
+  }
+
+  it('writes warn/error lines next to the live event and keeps the verdict', async () => {
+    // The reported shape: an entry waits on a service that never arrives.
+    // `Fiber#await()` resolves anyway, so the mount reports live and the only
+    // trace is what the host logged while composing the subtree. Those lines
+    // must survive into the exportable log; the verdict itself must not move.
+    const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-'))
+    const logFile = join(dir, 'events.log')
+    configurePersistentLog(logFile)
+    try {
+      entryPkg(dir, 'quiet-entry')
+      const host = hostLogger()
+      const logging = {
+        plugin: () => {
+          host.record('warn', 'mkt-quiet-entry', 'service "database" is required but not provided')
+          host.record('info', 'unrelated', 'must not be copied')
+          return { await: () => Promise.resolve(), dispose: () => {} }
+        },
+        logger: host.logger,
+      }
+
+      const result = await hotMount(logging, dir, 'quiet-entry')
+      expect(result.ok).toBe(true)
+      expect(result.reason).toBeNull()
+      const logged = readPersistentLog(logFile).join('\n')
+      expect(logged).toContain('quiet-entry: live')
+      expect(logged).toContain('the host logged this while mounting — mkt-quiet-entry: service')
+      expect(logged).toContain('is required but not provided')
+      expect(logged).not.toContain('must not be copied')
+      // The sink must not outlive the mount.
+      expect(host.disposed).toEqual(['disposed'])
+    } finally {
+      configurePersistentLog(null)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+
+  it('renders an Error argument as its stack or message, not the empty object', async () => {
+    // cordis `_method` hands the raw `args: [Error]` to exporters without
+    // formatting, so a `Logger.format`-style Error in the args must survive
+    // into the exportable line. `JSON.stringify(new Error(...))` is `'{}'`,
+    // which would read as `... — name: {}` and lose the actual complaint.
+    const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-'))
+    const logFile = join(dir, 'events.log')
+    configurePersistentLog(logFile)
+    try {
+      entryPkg(dir, 'error-entry')
+      const host = hostLogger()
+      const logging = {
+        plugin: () => {
+          host.record('error', 'mkt-error-entry', new Error('service "connection" has been registered'))
+          return { await: () => Promise.resolve(), dispose: () => {} }
+        },
+        logger: host.logger,
+      }
+
+      const result = await hotMount(logging, dir, 'error-entry')
+      expect(result.ok).toBe(true)
+      const logged = readPersistentLog(logFile).join('\n')
+      expect(logged).toContain('the host logged this while mounting — mkt-error-entry:')
+      // The log line serializes the stack; the message text must be present.
+      // (The quotes are escaped by JSON serialization, so match around them.)
+      expect(logged).toContain('Error: service')
+      expect(logged).toContain('has been registered')
+      // The empty object `JSON.stringify` would have produced must not appear.
+      expect(logged).not.toContain('mkt-error-entry: {}')
+      expect(host.disposed).toEqual(['disposed'])
+    } finally {
+      configurePersistentLog(null)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('releases the sink when the host refuses to create the plugin', async () => {
+    // `ctx.plugin()` throws on a disposed fiber before it creates anything.
+    // The sink is registered by then, and the market's failure branch never
+    // sees it — a leaked sink would collect every later log line.
+    const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-'))
+    try {
+      entryPkg(dir, 'throwing-host')
+      const host = hostLogger()
+      const result = await hotMount({
+        plugin: () => { throw new Error('fiber is disposed') },
+        logger: host.logger,
+      }, dir, 'throwing-host')
+      expect(result.ok).toBe(false)
+      expect(host.disposed).toEqual(['disposed'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('mounts exactly as before when the host logger cannot export', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dshm-hot-'))
+    try {
+      entryPkg(dir, 'plain-host')
+      const result = await hotMount({ plugin: () => ({ await: () => Promise.resolve(), dispose: () => {} }) }, dir, 'plain-host')
+      expect(result.ok).toBe(true)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

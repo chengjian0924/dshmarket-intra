@@ -723,13 +723,45 @@ describe('user patch package resolution (#205)', () => {
     writeLoadablePackage(dir, 'healthy')
     // Every installed package is a symlink into the store; flagging those
     // would put every profile in existence on this list.
-    mkdirSync(join(dir, 'node_modules', '.pnpm', 'linked@1.0.0', 'node_modules', 'linked'), { recursive: true })
-    writeFileSync(join(dir, 'node_modules', '.pnpm', 'linked@1.0.0', 'node_modules', 'linked', 'package.json'), '{"name":"linked"}')
-    symlinkSync(join('..', '.pnpm', 'linked@1.0.0', 'node_modules', 'linked'), join(dir, 'node_modules', 'linked'), 'dir')
+    const storeLink = join('.pnpm', 'linked@1.0.0', 'node_modules', 'linked')
+    const target = join(dir, 'node_modules', storeLink)
+    mkdirSync(target, { recursive: true })
+    writeFileSync(join(target, 'package.json'), '{"name":"linked"}')
+    const link = join(dir, 'node_modules', 'linked')
+    // On Windows a real directory junction needs no developer-mode symlink privilege.
+    if (process.platform === 'win32') symlinkSync(target, link, 'junction')
+    else symlinkSync(join('..', storeLink), link, 'dir')
 
     const report = analyzeProfile(dir, { dshInstallDir: null, homeDir: join(tmp, 'empty-home') })
 
     expect(report.residuals).toEqual([])
+  })
+
+  it('judges scoped packages one by one instead of flagging the @scope root (#1261)', () => {
+    const dir = pdir()
+    writeProfile(dir, { name: 'web-profile', dependencies: { '@acme/declared': '^1.0.0' } })
+    const modules = join(dir, 'node_modules')
+    // Hoisted layout: scopes that hold in-use packages must never be listed.
+    for (const scope of ['@types', '@babel', '@acme', '@ai-sdk', '@noble', '@sinclair']) {
+      writeLoadablePackage(dir, `${scope}/ok`)
+      writeLoadablePackage(dir, `${scope}/two`)
+    }
+    // Empty scopes: safe to delete, and reported as such.
+    for (const scope of ['@empty-a', '@empty-b', '@empty-c']) mkdirSync(join(modules, scope), { recursive: true })
+    // A scope with one valid child and one broken child: only the child.
+    writeLoadablePackage(dir, '@mixed/good')
+    mkdirSync(join(modules, '@mixed', 'bad'), { recursive: true })
+    // A declared child without package.json is the bundle layers' to report.
+    mkdirSync(join(modules, '@acme', 'declared'), { recursive: true })
+
+    const report = analyzeProfile(dir, { dshInstallDir: null, homeDir: join(tmp, 'empty-home') })
+
+    expect(report.residuals).toEqual([
+      { name: '@empty-a', path: join('node_modules', '@empty-a'), kind: 'empty-directory', declared: false },
+      { name: '@empty-b', path: join('node_modules', '@empty-b'), kind: 'empty-directory', declared: false },
+      { name: '@empty-c', path: join('node_modules', '@empty-c'), kind: 'empty-directory', declared: false },
+      { name: '@mixed/bad', path: join('node_modules', '@mixed', 'bad'), kind: 'incomplete-package', declared: false },
+    ])
   })
 
   it('does not skip a broken nearer package directory for a healthy parent copy', () => {
@@ -1473,6 +1505,94 @@ describe('in-box bundles that cannot be located (#369)', () => {
     })
     expect(official?.directory).not.toBe(stale)
     expect(report.summary.ok).toBe(true)
+  })
+
+  it('does not judge an official bundle by a copy pnpm laid into the profile as a peer (#1281)', () => {
+    // dsh-computer-use-win peers on @deepseek-ai/dsh-mcp-client, so pnpm puts
+    // the npm copy (no dsh.bundle.patch) in the profile's node_modules. The
+    // host loads its own copy from the hidden installation; this one is a
+    // shadow, and calling it "will fail to boot" rolled back every update.
+    const dir = pdir()
+    writeProfile(dir, {
+      name: 'web-profile',
+      dependencies: { 'dsh-computer-use-win': '0.6.1' },
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-mcp-client'] } },
+    })
+    writePackage(dir, '@deepseek-ai/dsh-mcp-client', {
+      name: '@deepseek-ai/dsh-mcp-client',
+      version: '0.2.2-rc.5',
+      exports: { '.': './lib/index.js' },
+    })
+
+    const report = analyzeProfile(dir, desktop())
+    const mcp = report.bundles.find(layer => layer.name === '@deepseek-ai/dsh-mcp-client')
+
+    expect(mcp).toMatchObject({ directory: null, error: null, unresolvedInbox: true })
+    expect(report.summary.errors.join('\n')).not.toMatch(/declares no dsh\.bundle\.patch/)
+    expect(report.summary.ok).toBe(true)
+  })
+
+  it('does not call an installation component a boot failure when a profile row names it (#1402)', () => {
+    // @deepseek-ai/dsh-desktop-host is the private Node-mode host process the
+    // Desktop shell spawns. It carries no `dsh` block at all, and a shipped
+    // Desktop profile can list it beside the real bundles. The boot throws
+    // "declares no dsh.bundle" for that manifest and SKIPS the row: every
+    // bundle is loaded in its own try/catch, so the profile still starts. The
+    // check called the same manifest "the profile will fail to boot", and trial
+    // validation rolled back every install and update — blaming whichever
+    // plugin the user was updating.
+    const resources = join(tmp, 'resources-desktop')
+    const install = writePackage(join(resources, 'app.asar', 'dsh'), '@deepseek-ai/dsh', {
+      name: '@deepseek-ai/dsh',
+      version: '0.2.2-rc.5',
+    })
+    writePackage(join(resources, 'app.asar', 'dsh'), '@deepseek-ai/dsh-desktop-host', {
+      name: '@deepseek-ai/dsh-desktop-host',
+      version: '0.2.2-rc.5',
+      private: true,
+    })
+    const dir = pdir()
+    writeProfile(dir, {
+      name: 'desktop-profile',
+      dependencies: {},
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-desktop-host'] } },
+    })
+
+    const report = analyzeProfile(dir, { dshInstallDir: install, homeDir: join(tmp, 'empty-home') })
+    const host = report.bundles[0]
+
+    expect(host?.directory).toContain('dsh-desktop-host')
+    expect(host).toMatchObject({ notABundle: true, error: null, patchPaths: [] })
+    expect(report.summary.errors).toEqual([])
+    expect(report.summary.warnings.join('\n')).toMatch(/not a bundle layer/)
+    expect(report.summary.ok).toBe(true)
+    // The rollback the report describes happens in trial validation, which
+    // refuses an update over any bundle-level error.
+    expect(trialValidate(dir, ['@deepseek-ai/dsh-desktop-host'], {
+      dshInstallDir: install,
+      homeDir: join(tmp, 'empty-home'),
+    }).errors).toEqual([])
+  })
+
+  it('still calls a COMMUNITY package with no dsh block a boot failure (#1402)', () => {
+    // The relaxation is for what the installation ships. A community package
+    // that answers to a bundle row and declares no `dsh` block at all is a row
+    // the user can remove, so the verdict stays.
+    const dir = pdir()
+    const install = join(tmp, 'dsh-install')
+    mkdirSync(install, { recursive: true })
+    writeFileSync(join(install, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.1.7' }))
+    writeProfile(dir, {
+      name: 'web-profile',
+      dependencies: { 'dsh-not-a-bundle': '1.0.0' },
+      dsh: { profile: { bundles: ['dsh-not-a-bundle'] } },
+    })
+    writePackage(dir, 'dsh-not-a-bundle', { name: 'dsh-not-a-bundle', version: '1.0.0' })
+
+    const report = analyzeProfile(dir, { dshInstallDir: install, homeDir: join(tmp, 'empty-home') })
+
+    expect(report.bundles[0]?.notABundle).toBeUndefined()
+    expect(report.bundles[0]?.error).toMatch(/declares no dsh\.bundle\.patch/)
   })
 
   it('uses the healed parent fallback behind a stale direct in-box shadow', () => {

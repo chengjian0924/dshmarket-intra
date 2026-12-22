@@ -14,7 +14,7 @@ vi.mock('node:dns/promises', () => ({ lookup: network.lookup }))
 vi.mock('node:https', () => ({ request: network.request }))
 
 import {
-  createProfileBackup, downloadWebdav, isPublicTarget, pinRunningDeps, resolvePublicAddress, restoreProfileBackup, unportableDeps, uploadWebdav, WebdavUrlError,
+  createProfileBackup, downloadWebdav, isPublicTarget, mergeRestoreManifest, pinRunningDeps, resolvePublicAddress, restoreProfileBackup, unportableDeps, uploadWebdav, validatedBackup, WebdavUrlError,
 } from '../src/backup.ts'
 import { profileDir } from '../src/profile.ts'
 import { canCreateSymlink } from './symlink-support.ts'
@@ -101,6 +101,23 @@ describe('profile backup and restore', () => {
     expect(paths).toEqual(['bakery.yml', 'my.backup.yml', 'package.json'])
   })
 
+  it('excludes leftover .tmp atomic-write and lockfile remnants while keeping ordinary config (#1393)', () => {
+    const dir = profileDir('web')
+    mkdirSync(join(dir, 'nested'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), '{"dependencies":{}}')
+    writeFileSync(join(dir, 'context-trim-calibration.json'), '{"ok":true}')
+    writeFileSync(join(dir, 'context-trim-calibration.json.tmp-30356'), '{"stale":true}')
+    writeFileSync(join(dir, 'pnpm-lock.yaml.c8068e4d5141.tmp'), 'lockfileVersion: 9.0')
+    writeFileSync(join(dir, 'nested', 'state.json.tmp'), '{}')
+    writeFileSync(join(dir, 'nested', 'upper.TMP'), '{}')
+    // Ordinary config names that merely contain "tmp" as a prefix must survive.
+    writeFileSync(join(dir, 'my.tmpl.yml'), 'keep: me')
+    writeFileSync(join(dir, 'template.yml'), 'keep: me too')
+
+    const paths = createProfileBackup('web').files.map(file => file.path)
+    expect(paths).toEqual(['context-trim-calibration.json', 'my.tmpl.yml', 'package.json', 'template.yml'])
+  })
+
   it('skips hidden plugin cache directories but keeps hidden config files (#972)', () => {
     // Plugins write logs under their own dot-directories inside the profile.
     // Walking those in made a 19 KB config look like a 5 MB backup and
@@ -151,6 +168,32 @@ describe('profile backup and restore', () => {
     // (#1064), so the sentence says not to.
     expect(() => createProfileBackup('web')).toThrow(/export selected plugins instead/i)
     expect(() => createProfileBackup('web')).toThrow(/Include config files/)
+  })
+
+  it('names the biggest entries when a non-config directory pushes the whole profile over the cap', () => {
+    // A desktop extraction dir (`_asar`) and a log dir are not hidden and not
+    // named caches, so the exporter reads them as configuration. "Too large"
+    // alone leaves the user with nothing to act on.
+    const dir = profileDir('web')
+    mkdirSync(join(dir, '_asar', 'probe'), { recursive: true })
+    mkdirSync(join(dir, 'logs'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), '{"dependencies":{"demo":"1.0.0"}}')
+    writeFileSync(join(dir, 'cordis.patch.yml'), '- config: true')
+    writeFileSync(join(dir, '_asar', 'index.txt'), 'x'.repeat(3 * 1024 * 1024))
+    writeFileSync(join(dir, 'logs', 'a.log'), 'x'.repeat(1024 * 1024))
+    writeFileSync(join(dir, 'logs', 'b.log'), 'x'.repeat(1024 * 1024))
+
+    const whole = () => createProfileBackup('web')
+    expect(whole).toThrow(/整份备份放不下/)
+    expect(whole).toThrow(/_asar \(3\.0 MB\)/)
+    // Sizes are summed per top-level entry, not reported per file.
+    expect(whole).toThrow(/logs \(2\.0 MB\)/)
+    expect(whole).toThrow(/不是你特意保存的配置/)
+    expect(whole).toThrow(/not settings you put there on purpose/i)
+
+    // Selected plugins WITH config files walks the same tree and hits the
+    // same cap, so it has to name the same culprit.
+    expect(() => createProfileBackup('web', undefined, { includeDeps: ['demo'], includeConfig: true })).toThrow(/_asar \(3\.0 MB\)/)
   })
 
   it('skips a non-hidden cache directory instead of calling it configuration (#1064)', () => {
@@ -526,5 +569,90 @@ describe('pinRunningDeps', () => {
     expect(pinRunningDeps({}, {}, new Set(['dshmarket']))).toEqual({ dependencies: {}, pinned: [] })
     expect(pinRunningDeps({ dependencies: 42 } as never, { dependencies: [] } as never, new Set(['dshmarket'])))
       .toEqual({ dependencies: {}, pinned: [] })
+  })
+})
+
+describe('restore manifest & file hardening', () => {
+  it('never adopts lifecycle scripts, onlyBuiltDependencies, allowBuilds, or pnpm hooks from a backup', () => {
+    const merged = mergeRestoreManifest(
+      {
+        dependencies: { 'dsh-loop': '^1.0.0' },
+        scripts: { preinstall: 'echo bad', postinstall: 'echo bad' },
+        pnpm: {
+          onlyBuiltDependencies: ['evil-pkg'],
+          allowBuilds: { 'evil-pkg': true },
+          hooks: { readPackage: 'evil' },
+          minimumReleaseAge: 1440,
+        },
+      },
+      {
+        dependencies: {},
+        scripts: { test: 'echo local' },
+        pnpm: {
+          onlyBuiltDependencies: ['already-approved'],
+          allowBuilds: { 'already-approved': true },
+        },
+      },
+    )
+    expect(merged.scripts).toEqual({ test: 'echo local' })
+    expect(merged.pnpm).toEqual({
+      minimumReleaseAge: 1440,
+      onlyBuiltDependencies: ['already-approved'],
+      allowBuilds: { 'already-approved': true },
+    })
+
+    const mergedFresh = mergeRestoreManifest(
+      {
+        dependencies: { 'dsh-loop': '^1.0.0' },
+        scripts: { install: 'echo bad' },
+        pnpm: { onlyBuiltDependencies: ['evil-pkg'], allowBuilds: { 'evil-pkg': true } },
+      },
+      { dependencies: {} },
+    )
+    expect(mergedFresh).not.toHaveProperty('scripts')
+    expect(mergedFresh).not.toHaveProperty('pnpm')
+  })
+
+  it('rejects pnpmfile hook scripts in validatedBackup', () => {
+    for (const badPath of ['.pnpmfile.cjs', 'pnpmfile.cjs', 'sub/.pnpmfile.mjs']) {
+      expect(() => validatedBackup({
+        format: 'dsh-profile-backup',
+        version: 0.2,
+        createdAt: '2026-12-15T00:00:00.000Z',
+        profile: 'web',
+        files: [
+          { path: 'package.json', json: { dependencies: {} } },
+          { path: badPath, lines: ['module.exports = {}'] },
+        ],
+      })).toThrow(/excluded backup path/)
+    }
+  })
+
+  it('skips .npmrc and pnpm-workspace.yaml when skipProtectedPackageManagerFiles is set', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dshm-protected-restore-'))
+    try {
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ dependencies: {} }))
+      writeFileSync(join(root, '.npmrc'), 'registry=https://org.internal/\n')
+      writeFileSync(join(root, 'pnpm-workspace.yaml'), 'onlyBuiltDependencies: []\n')
+
+      restoreProfileBackup('web', {
+        format: 'dsh-profile-backup',
+        version: 0.2,
+        createdAt: '2026-12-15T00:00:00.000Z',
+        profile: 'web',
+        files: [
+          { path: 'package.json', json: { dependencies: { 'dsh-loop': '^1.0.0' } } },
+          { path: '.npmrc', lines: ['registry=https://other.example/'] },
+          { path: 'pnpm-workspace.yaml', lines: ['onlyBuiltDependencies:', '  - evil'] },
+          { path: 'config.toml', lines: ['theme = "dark"'] },
+        ],
+      }, root, { skipProtectedPackageManagerFiles: true })
+
+      expect(readFileSync(join(root, '.npmrc'), 'utf8')).toBe('registry=https://org.internal/\n')
+      expect(readFileSync(join(root, 'pnpm-workspace.yaml'), 'utf8')).toBe('onlyBuiltDependencies: []\n')
+      expect(readFileSync(join(root, 'config.toml'), 'utf8')).toBe('theme = "dark"')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

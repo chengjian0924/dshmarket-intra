@@ -53,6 +53,29 @@ hard failure — the job installs the CLI itself, so a silent skip there would
 report "e2e passed" for a run that asserted nothing. Browser download can use a mirror:
 `PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright npx playwright install chromium`.
 
+### Driving the official-desktop branch on a plain host
+
+`dsh web` never takes the Electron app's branch by itself: that branch is for a
+profile called `desktop`, which the host refuses to boot. `launchMarketScaffold
+({ officialDesktop: true })` gets the same code path anyway — the market's own
+config names the profile `desktop` and `profiles/desktop` is a symlink to the
+real one — so ordinary plugin changes go through `ctx.get('pluginManager')`.
+`selfVersions: [a, b]` installs the market
+itself from the fixture registry at `a` and publishes `b`, which is how a spec
+updates the market from inside itself.
+
+`tests/web/desktop-update.e2e.ts` checks the contract of the selected host.
+Without a plugin manager, the Desktop install must leave the profile intact.
+On hosts that overwrite an installed bundle and request a restart, the spec
+checks the version on disk and the version running before and after restarting
+the same profile. On hosts that support a live update, the fixture must report
+the new version in the same process, whether the market uses remove-then-install
+or the host's `updateBundle` method. Run the spec against one host with
+`DSHM_E2E_DSH=<dsh bin> npm run test:web -- tests/web/desktop-update.e2e.ts`.
+When testing with the official Desktop CLI that supplies its own pnpm, set
+`DSHM_E2E_DESKTOP_PNPM=1`. The self-update cases then check that failed
+installs leave the old market serving and that the next start loads a successful update.
+
 ## The one check no lane can run: provisioning pnpm
 
 Every automated lane has pnpm already — CI installs it, developer machines

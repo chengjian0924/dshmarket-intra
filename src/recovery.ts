@@ -36,7 +36,7 @@ import { connect } from 'node:net'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readJsonBody, sameOrigin, sendJson } from './http.ts'
-import { redactHomePaths } from './log-redaction.ts'
+import { redactCredentials, redactHomePaths } from './log-redaction.ts'
 import { disableRow, enableRow } from './patch.ts'
 import { addProfileBundle, removeProfileBundle } from './profile.ts'
 
@@ -412,7 +412,8 @@ export async function applyRecovery(
     }
     if (error === null) {
       for (const row of plugin.rows) {
-        const result = want ? await enableRow(config.patchPath, row) : await disableRow(config.patchPath, row)
+        const options = { packageName: plugin.name }
+        const result = want ? await enableRow(config.patchPath, row, options) : await disableRow(config.patchPath, row, options)
         if (!result.ok) {
           error = result.reason ?? 'the patch layer refused the write'
           break
@@ -566,12 +567,7 @@ async function waitForPortFree(port: number, timeoutMs: number): Promise<boolean
  * one unreadable line, which is the opposite of what the export is for.
  */
 function redactLog(text: string): string {
-  return redactHomePaths(text)
-    .replace(/sk-[A-Za-z0-9_-]{8,}/g, 'sk-***')
-    .replace(/gh[pousr]_[A-Za-z0-9]{16,}/g, 'gh*_***')
-    .replace(/npm_[A-Za-z0-9]{16,}/g, 'npm_***')
-    .replace(/bearer\s+\S+/giu, 'Bearer ***')
-    .replace(/(authorization|token|apikey|api-key|password)(["':=\s]+)\S+/giu, '$1$2***')
+  return redactCredentials(redactHomePaths(text))
 }
 
 /** Read the replacement's log; a missing or unreadable file reads as empty. */

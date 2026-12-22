@@ -67,7 +67,10 @@ jobs:
             https://awesome-dsh-plugin.com/index.json -o data/market-index.json \
             || echo "index.json unavailable — this deploy carries no market index"
 
-      - run: node scripts/build-site.mjs
+      - name: Build site
+        # Auto Ads are intentionally disabled site-wide while AdSense review
+        # preparation is underway; do not pass ADSENSE_CLIENT until scheduled.
+        run: node scripts/build-site.mjs
 
       - uses: actions/upload-pages-artifact@v3
         with:

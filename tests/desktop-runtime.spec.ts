@@ -117,6 +117,27 @@ describe('DSH Desktop package runtime', () => {
     await expect(resultPromise).resolves.toMatchObject({ cancelled: true, timedOut: false })
   })
 
+  it('does not mark a stop that landed after pnpm already succeeded (#1151)', async () => {
+    const stdout = new PassThrough()
+    const stderr = new PassThrough()
+    let resolveDone!: (value: { exitCode: number | null; signal: NodeJS.Signals | null }) => void
+    const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(resolve => {
+      resolveDone = resolve
+    })
+    const service: DesktopPnpmLike = {
+      runPlugin() {
+        return { stdout, stderr, done, cancel: () => {} }
+      },
+    }
+    const runtime = createDesktopPluginRuntime(service, profileFixture(), '/tmp', 10_000)
+    const resultPromise = runtime.runPlugin('desktop', ['update'])
+    // The user asked to stop, but the operation had already finished: the exit
+    // code decides, not the request.
+    expect(runtime.cancelActive()).toBe(true)
+    resolveDone({ exitCode: 0, signal: null })
+    await expect(resultPromise).resolves.toMatchObject({ exitCode: 0, cancelled: false, timedOut: false })
+  })
+
   it('preserves the Desktop generation-wide busy signal', async () => {
     const service: DesktopPnpmLike = {
       runPlugin() {
@@ -221,6 +242,8 @@ describe('Anywhere Labs install boundary (#215, #219, #272)', () => {
   it('reports the exact rollback targets its host boundary can execute', async () => {
     const { service } = boundaryService()
     const restricted = createDesktopPluginRuntime(service, profileFixture(), '/tmp', 10_000)
+    const subpackage = `github:o/r#${'a'.repeat(40)}&path:/packages/example`
+    expect(restricted.supportsExactRollbackTarget?.(subpackage)).toBe(false)
     expect(restricted.supportsExactRollbackTarget?.('example-plugin@1.2.3')).toBe(true)
     expect(restricted.supportsExactRollbackTarget?.('github:owner/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')).toBe(false)
     expect(restricted.supportsExactRollbackTarget?.('https://github.com/o/r/releases/download/v1.0.0/plugin.tgz')).toBe(false)
@@ -235,6 +258,8 @@ describe('Anywhere Labs install boundary (#215, #219, #272)', () => {
       },
     }, profileFixture(), '/tmp', 10_000)
     expect(ordinary.supportsExactRollbackTarget?.('github:owner/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')).toBe(true)
+    expect(ordinary.supportsExactRollbackTarget?.(subpackage)).toBe(true)
+    expect(ordinary.supportsExactRollbackTarget?.(subpackage + '&path:/other')).toBe(false)
     await ordinary.dispose()
   })
 

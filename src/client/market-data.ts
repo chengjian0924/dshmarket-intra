@@ -5,7 +5,11 @@
 
 import type { DiagnosticReportV1 } from '../diagnostics.ts'
 import { findCatalogEntryForLocal } from '../catalog-local-match.ts'
-import { parseSourceUrl } from '../sources.ts'
+import { SEARCH_SYNONYM_GROUPS } from '../search-synonyms.ts'
+import { catalogReleaseSourceOf, NPM_NAME_RE, parseSourceUrl } from '../sources.ts'
+import { imageAllowed, orgPolicy } from './org-policy.ts'
+import type { StartupRepairSnapshot } from '../startup-repair-report.ts'
+import type { CheckoutRecoveryStatus } from '../pending-checkout-links.ts'
 export type { SharedHostPackageDependencyFinding } from '../diagnostics.ts'
 
 /** Localized text keyed by language ('zh' / 'en'). */
@@ -31,7 +35,10 @@ export type LocalizedText = Record<string, string | undefined>
 export function api(path: string): string {
   const relative = path.replace(/^\/+/, '')
   if (typeof document === 'undefined') return `/${relative}`
-  return new URL(relative, document.baseURI).pathname
+  // Keep search — callers such as installed-compatibility pass ?hostVersion=
+  // (#1451). pathname alone dropped the query and the server answered 400.
+  const url = new URL(relative, document.baseURI)
+  return `${url.pathname}${url.search}`
 }
 
 export interface RegistryPlugin {
@@ -40,6 +47,8 @@ export interface RegistryPlugin {
   url: string
   npm?: string | null
   tarball?: string | null
+  /** Server-provided revision of this GitHub-only entry's compatibility source. */
+  compatibilityRevision?: string
   /** One legacy category id or several category ids. */
   category: string | string[]
   description?: LocalizedText
@@ -49,10 +58,14 @@ export interface RegistryPlugin {
   githubReleaseDownloads?: number | null
   githubReleaseDownloadsCheckedAt?: string | null
   /**
-   * npm downloads in the last 30 days, when the entry has a published
-   * package. Absent means "no npm package" — a coverage gap, not a zero.
+   * Registry downloads in the last 30 days (npm + npmmirror when available),
+   * when the entry has a published package. Absent means "no npm package" —
+   * a coverage gap, not a zero.
    */
   downloads?: number | null
+  /** Optional 30-day breakdown between npmjs.org and registry.npmmirror.com. */
+  downloadsNpm?: number | null
+  downloadsNpmmirror?: number | null
   /** Source-reported download window; absent dates must not be inferred. */
   downloadsStart?: string | null
   downloadsEnd?: string | null
@@ -85,6 +98,13 @@ export interface RegistryPlugin {
   icon?: string | null
   /** Author-curated screenshot URLs from the registry (#61); optional. */
   screenshots?: string[]
+  /** The version an administrator's policy fixed; the card says so. */
+  pinned?: string
+  /**
+   * Which added catalog listed this entry. Absent for the public catalog's
+   * own entries, so nothing about an ordinary card changes.
+   */
+  source?: { id: string; label: LocalizedText }
 }
 
 /** Category ids for one entry, de-duplicated in declaration order. */
@@ -100,6 +120,41 @@ export function pluginCategories(plugin: Pick<RegistryPlugin, 'category'>): stri
   return categories
 }
 
+/**
+ * Whether an entry's link is a GitHub repository page. Entries from an added
+ * catalog may link to any host, and the GitHub mark beside the name would
+ * be a wrong promise for those.
+ */
+export function linksToGithub(plugin: Pick<RegistryPlugin, 'url' | 'source'>): boolean {
+  // Intranet mode: the repository, its raw host and its avatar host all sit
+  // outside this network, so a card may not offer them as a link — the click
+  // can only fail. The name stays as text.
+  if (marketOffline()) return false
+  // The public catalog is GitHub by definition; only added catalogs can differ.
+  return plugin.source === undefined || parseSourceUrl(plugin.url) !== null
+}
+
+/** Why one catalog could not be read; the page words it, see `sourceErrorText`. */
+export interface SourceError {
+  code: 'network' | 'timeout' | 'auth' | 'http' | 'invalid' | 'empty' | 'file' | 'env' | 'policy'
+  detail: string
+}
+
+/** What the server knows about one catalog source. Never carries a secret. */
+export interface CatalogSourceInfo {
+  id: string
+  kind: 'public' | 'policy' | 'user'
+  label: LocalizedText
+  where: string
+  status: 'ok' | 'failed' | 'off'
+  count: number
+  skipped: number
+  error?: SourceError
+  locked: boolean
+  /** An imported offline bundle: its plugins install from files that came with it. */
+  offline?: true
+}
+
 /** The catalog payload under `registry` in /dsh-market/registry. */
 export interface Registry {
   /** Catalog generation marker; unchanged payload generations share caches. */
@@ -107,6 +162,29 @@ export interface Registry {
   count: number
   categories: Record<string, LocalizedText>
   plugins: RegistryPlugin[]
+  /** Present only when more than the public catalog is configured. */
+  sources?: CatalogSourceInfo[]
+}
+
+/** A source's name in the reader's language, then English, then whatever exists. */
+export function sourceLabel(label: LocalizedText | undefined, lang: string): string {
+  if (label === undefined) return ''
+  return label[lang] || label.en || label.zh || Object.values(label).find(text => text !== undefined && text !== '') || ''
+}
+
+/** The sources a reader can filter by: only those that actually loaded. */
+export function loadedSources(registry: Pick<Registry, 'sources'> | null): CatalogSourceInfo[] {
+  return (registry?.sources ?? []).filter(source => source.status === 'ok')
+}
+
+/** The one-line reason a source failed, in the reader's words (what happened, what to do). */
+export function sourceErrorText(error: SourceError | undefined, t: Translate): string {
+  if (error === undefined) return t('srcErrNetwork')
+  const key = {
+    network: 'srcErrNetwork', timeout: 'srcErrTimeout', auth: 'srcErrAuth', http: 'srcErrHttp',
+    invalid: 'srcErrInvalid', empty: 'srcErrEmpty', file: 'srcErrFile', env: 'srcErrEnv', policy: 'srcErrNetwork',
+  }[error.code]
+  return t(key).replace('{0}', error.detail)
 }
 
 /** Discovery-time verdict derived from a package's public manifest. */
@@ -114,15 +192,42 @@ export interface HostCompatibility {
   status: 'compatible' | 'incompatible' | 'unknown'
   basis: 'manifest' | 'undeclared' | 'unavailable'
   requirement: string | null
-  declarations: Array<{ kind: 'engine' | 'peer'; package?: string; range: string }>
+  declarations: Array<{ kind: 'engine' | 'peer' | 'dependency'; package?: string; range: string }>
+  retryAfterMs?: number
+  catalogChanged?: true
 }
 
 /** npm package name or GitHub catalog URL -> discovery-time host verdict. */
 export type HostCompatibilityMap = Record<string, HostCompatibility>
 
+/**
+ * The host requirement an installed row may show, and which version it
+ * describes (#1406).
+ *
+ * The scan can only answer for a catalog entry's version — `describeEntry`
+ * sends that version as the hint — while the card's version comes from the
+ * profile. Those disagree the moment a package is installed or updated outside
+ * the market, or updated past the release the daily catalog still lists, and
+ * the row then carries a verdict about a copy the user does not have: a
+ * release that declares `>=0.3.0-0` read as incompatible because the catalog
+ * entry it replaced declared `<0.3.0-0`. The manifest on disk answers for the
+ * version that is actually there, so it wins; the scan stays the answer for a
+ * row with nothing on disk to read.
+ */
+export function installedRowCompatibility(
+  onDisk: HostCompatibilityMap | undefined,
+  name: string,
+  scanKey: string | null,
+  scan: HostCompatibilityMap,
+): HostCompatibility | undefined {
+  const local = onDisk?.[name]
+  if (local !== undefined) return local
+  return scanKey === null ? undefined : scan[scanKey]
+}
+
 /** Keep GitHub packages in one repository distinct, independently of their display names. */
 export function hostCompatibilityKey(plugin: Pick<RegistryPlugin, 'npm' | 'url'>): string | null {
-  if (typeof plugin.npm === 'string' && plugin.npm !== '') return plugin.npm
+  if (typeof plugin.npm === 'string' && plugin.npm !== '') return NPM_NAME_RE.test(plugin.npm) ? plugin.npm : null
   return parseSourceUrl(plugin.url) === null ? null : plugin.url
 }
 
@@ -156,7 +261,7 @@ export type QueuedRowStaleReason = 'gone' | 'no-update' | 'target-changed'
  * have landed already).
  */
 export function queuedRowApplies(
-  row: { kind: 'install' | 'update' | 'uninstall'; name: string; url?: string; restore?: boolean; eligibleVersion?: string },
+  row: { kind: 'install' | 'update' | 'uninstall'; name: string; url?: string; restore?: boolean; eligibleVersion?: string; compatVersion?: string; compatibleVersion?: string },
   world: { installed: InstalledMap; updates: Record<string, UpdateStatus>; plugins: readonly RegistryPlugin[] },
 ): QueuedRowStaleReason | null {
   if (row.kind === 'install') {
@@ -164,12 +269,17 @@ export function queuedRowApplies(
     return world.plugins.some(plugin => plugin.url === row.url) ? null : 'gone'
   }
   if (world.installed[row.name] === undefined) return 'gone'
-  if (row.kind === 'update' && world.updates[row.name]?.updateAvailable !== true) {
+  // A profile-wide wait (#1252) is not "no update any more": the update is
+  // still there, it just cannot start yet. Keep the row; the drain says why.
+  if (row.kind === 'update' && world.updates[row.name]?.updateAvailable !== true
+    && world.updates[row.name]?.profileBlocked === undefined) {
     // A local restore replaces a checkout, not a newer release.
     if (row.restore === true && world.updates[row.name]?.kind === 'linked' &&
         findCatalogEntryForLocal(world.plugins, row.name) !== null) return null
     return 'no-update'
   }
+  if (row.kind === 'update' && row.compatVersion === undefined && row.restore !== true &&
+      row.compatibleVersion !== world.updates[row.name]?.compatibleVersion) return 'target-changed'
   if (row.kind === 'update' && row.eligibleVersion !== undefined &&
       row.eligibleVersion !== world.updates[row.name]?.eligibleVersion) return 'target-changed'
   return null
@@ -207,9 +317,17 @@ export function isGenerationSpec(spec: string): boolean {
 /** Per-package update status from /dsh-market/updates. */
 export interface UpdateStatus {
   updateAvailable?: boolean
+  /** The source could not be checked, so false is not a no-update verdict. */
+  checkFailed?: true
   /** Server-verified precise Desktop stable npm update target. */
   eligibleVersion?: string
-  version?: string
+  /** Exact alternate release compatible with the running host. */
+  compatibleVersion?: string
+  /** A newer release requires another host, and no eligible compatible upgrade was found. */
+  hostUpdateBlocked?: { version: string; requirement: string | null; hostVersion: string }
+  version?: string | null
+  /** The latest check failed; any retained update facts came from an earlier successful check. */
+  checkError?: 'unavailable'
   /** `github` | `npm` | `linked` | `generation` — the last is a host-managed
       install (#497): `latest` names a newer release, never an offer. */
   kind?: string
@@ -233,6 +351,9 @@ export interface UpdateStatus {
       remain available as `eligibleVersion` (#991); this names the held latest.
       `estimated` means the publication time is unknown, not a release-age ETA. */
   heldUpdate?: { latest: string; until: string; estimated?: true }
+  /** Another release in this profile is still inside the safety wait, so no
+      update can start (#1252). `readyAt` is null when the end is unknown. */
+  profileBlocked?: { name: string; version: string; readyAt: string | null }
   /** Explicit source migration; never part of update-all. */
   sourceMigration?:
     | { kind: 'git-to-npm'; repo: string; target: string }
@@ -285,6 +406,12 @@ export interface DrainHistoryWire {
 
 /** Poll payload from /dsh-market/status. */
 export interface MarketStatus {
+  /** Policy switches turned off or overridden by the organization; omitted when open. */
+  policy?: Parameters<typeof import('./org-policy.ts').setOrgPolicy>[0]
+  /** The official Desktop host's repair of updates interrupted before this start. */
+  startupRepair?: StartupRepairSnapshot
+  /** The market's own recovery of local links disconnected by a source switch. */
+  checkoutRecovery?: CheckoutRecoveryStatus
   /** The market's own version — rendered in the heading so screenshots carry it. */
   version?: string
   /**
@@ -300,6 +427,8 @@ export interface MarketStatus {
   catalog?: string[]
   /** Whether the profile package manager owns the market dependency. */
   selfManaged?: boolean
+  /** True when the desktop installer bundles the market as an optional bundle (#1439). */
+  selfHostBundled?: boolean
   /** Legacy single prefix for browser bundles predating githubRoutes. */
   githubProxy?: string | null
   /** Ordered per-service routes; null means the canonical GitHub URL. */
@@ -371,6 +500,10 @@ export interface MarketStatus {
    * older host, which reads as "no button": the banner explains instead.
    */
   restart?: boolean
+  /** DSH Desktop owns the process: the market cannot restart it. */
+  desktopHost?: boolean
+  /** The server can swap in its own newer version without a restart. */
+  selfReload?: boolean
 }
 
 /**
@@ -405,6 +538,8 @@ export interface ActivationInfo {
   hot: boolean
   /** Set when this package is a library another installed plugin pulled in (#634). */
   dependencyOf?: string
+  /** The bundle that mounts this package by name — host-provided, not the profile's call (#1367). */
+  hostProvided?: string
   /** Loaded by the user's own setup, which the market cannot see (#813). */
   loadedByProfile?: true
   /** Explicit dsh.kind library, without a plugin surface. */
@@ -458,6 +593,13 @@ export interface InstalledPayload {
   activation?: Record<string, ActivationInfo>
   diagnostics?: DiagnosticReportV1
   live?: string[]
+  /**
+   * What each installed package's own manifest on disk declares about this
+   * host (#1406). Present only for a package that is actually in
+   * `node_modules`: a row with nothing on disk has no version to describe and
+   * keeps asking the discovery scan.
+   */
+  installedCompatibility?: HostCompatibilityMap
   /** Plugins the user switched off; persisted across restarts (#60). */
   disabled?: string[]
   /**
@@ -495,6 +637,24 @@ export function groupSwitchState(members: string[] | undefined, disabled: Readon
   return anyOn && anyOff ? 'mixed' : anyOff ? 'off' : 'on'
 }
 
+/**
+ * What an installed row's on/off tag is allowed to claim (#1278).
+ *
+ * The tag reports switch membership: "off" means the market's disable list
+ * holds this name. Membership is not availability — a bundle whose package
+ * no longer resolves (installed failed, node_modules cleaned, declared by
+ * hand) verifies as `missing` and is absent from that list, so the naive
+ * answer would be "on": a row claiming a running plugin for a package no
+ * boot can load, next to red text asking the user to reinstall it.
+ *
+ * `null` means the row keeps the activation's own diagnosis instead, which
+ * is what inert and broken rows already do (#60).
+ */
+export function installedStateTag(off: boolean, state: ActivationState | undefined): 'on' | 'off' | null {
+  if (state === 'missing') return null
+  return off ? 'off' : 'on'
+}
+
 /** Registered theme definition surfaced by the theme service snapshot. */
 export interface ThemeDef {
   id: string
@@ -510,6 +670,45 @@ export interface ThemeSnapshot {
 
 /** Bound locale translator for the dsh-market namespace. */
 export type Translate = (key: string) => string
+
+export interface MarketLocaleStore {
+  subscribe(callback: () => void): () => void
+  getSnapshot(): { active: string }
+}
+
+/** Match the languages for which the market registers its own dictionary. */
+export function marketUiLocale(active: string): 'zh-CN' | 'en' | 'ja' | 'ru-RU' {
+  const language = active.toLowerCase().split(/[-_]/)[0]
+  return language === 'zh' ? 'zh-CN' : language === 'ja' ? 'ja' : language === 'ru' ? 'ru-RU' : 'en'
+}
+
+/** Release versions get a prefix and commit targets get a short SHA. */
+export function displayLatest(latest: string): string {
+  // Check commit SHAs before digit-leading versions (#1449): 10/16 of hex SHAs
+  // start with 0-9, and semver releases always carry dots so they never match.
+  if (/^[0-9a-f]{12,40}$/i.test(latest)) return latest.slice(0, 7)
+  if (/^\d/.test(latest)) return 'v' + latest
+  return latest
+}
+
+/** A time is shown only when a future eligibility deadline is known. */
+export function marketHeldVersionText(
+  held: NonNullable<UpdateStatus['heldUpdate']>,
+  locale: string,
+  t: Translate,
+): string {
+  const version = displayLatest(held.latest)
+  const until = new Date(typeof held.until === 'string' ? held.until : NaN)
+  const now = new Date()
+  if (held.estimated === true || !(until.getTime() > now.getTime())) return version
+  const time = new Intl.DateTimeFormat(marketUiLocale(locale), {
+    ...(until.toDateString() === now.toDateString() ? {} : { month: 'short', day: 'numeric' }),
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(until)
+  return t('marketVersionAvailableAt').replace('{0}', version).replace('{1}', time)
+}
 
 export function avatarColor(name: string): string {
   let hash = 0
@@ -586,6 +785,8 @@ export interface ListQuery {
   hostCompatibility?: HostCompatibilityMap
   /** Hide only entries that are known to be incompatible; unknown stays visible. */
   compatibleWithHost?: boolean
+  /** Keep only this catalog's entries; 'all' or absent keeps everything. 'public' is the public catalog. */
+  source?: string
 }
 
 /**
@@ -638,6 +839,67 @@ function cachedPluginSearchText(plugin: RegistryPlugin, value: string): string {
 }
 
 /**
+ * Synonym lookup built from the curated table in search-synonyms.ts: a
+ * normalized term -> the other words that mean the same thing. Built on first
+ * use so it can reuse `searchText` above.
+ */
+let synonymIndex: Map<string, string[]> | null = null
+
+function synonymsOf(term: string): string[] {
+  if (synonymIndex === null) {
+    const index = new Map<string, Set<string>>()
+    for (const group of SEARCH_SYNONYM_GROUPS) {
+      const terms = [...new Set(group.terms.map(searchText))].filter(Boolean)
+      const broad = (group.broad ?? []).map(searchText).filter(Boolean)
+      for (const term of terms) {
+        // One-character words would match half the catalog; never expand them.
+        if ([...term].length < 2) continue
+        const alts = index.get(term) ?? new Set<string>()
+        for (const other of [...terms, ...broad]) if (other !== term) alts.add(other)
+        index.set(term, alts)
+      }
+    }
+    synonymIndex = new Map([...index].map(([term, alts]) => [term, [...alts]]))
+  }
+  return synonymIndex.get(term) ?? []
+}
+
+/** One thing the user typed (a word, or a whole known phrase) and what else means it. */
+interface QueryUnit {
+  words: string[]
+  alts: Array<(text: string) => boolean>
+}
+
+const hanScript = /\p{Script=Han}/u
+
+/**
+ * Latin synonyms match whole words only (plus a plural "s"), so `git` never
+ * matches "digital" and `qq` never matches inside a longer token. Han words
+ * have no word boundaries and match as substrings.
+ */
+function synonymMatcher(alt: string): (text: string) => boolean {
+  if (hanScript.test(alt)) return text => text.includes(alt)
+  const exact = ` ${alt} `
+  const plural = ` ${alt}s `
+  return text => {
+    const padded = ` ${text} `
+    return padded.includes(exact) || padded.includes(plural)
+  }
+}
+
+function queryUnits(query: string, tokens: string[]): QueryUnit[] {
+  const whole = query === '' ? [] : synonymsOf(query)
+  if (whole.length > 0) return [{ words: tokens, alts: whole.map(synonymMatcher) }]
+  return tokens.map(token => ({ words: [token], alts: synonymsOf(token).map(synonymMatcher) }))
+}
+
+const WEIGHT_NAME = 700
+const WEIGHT_OWNER = 400
+const WEIGHT_PREFERRED_DESCRIPTION = 280
+const WEIGHT_OTHER_DESCRIPTION = 240
+const WEIGHT_CATEGORY = 180
+
+/**
  * Relevance within one field. Exact matches beat phrase matches, which beat
  * words scattered through the field; for a multi-word query every word must
  * occur in the same field. A prefix match is NOT ranked above a phrase match
@@ -645,6 +907,11 @@ function cachedPluginSearchText(plugin: RegistryPlugin, value: string): string {
  * distinction mostly punished the naming convention and overrode the sort
  * the user picked (#815: `computer-use-vision` with 355 downloads above
  * `dsh-computer-use` with 3.6k, under "downloads").
+ *
+ * Within a tier, one small tie-breaker (16, so it never lifts a hit into the
+ * next tier): the query as a whole word beats the query buried in a longer
+ * word ("git" in "digital"). Counting repeated mentions was tried and
+ * dropped: it rewards keyword stuffing over popularity.
  */
 function fieldRelevance(
   plugin: RegistryPlugin,
@@ -657,20 +924,41 @@ function fieldRelevance(
   const text = cachedPluginSearchText(plugin, value)
   if (text === '' || !tokens.every(token => text.includes(token))) return 0
   if (text === query) return weight + 300
-  if (text.includes(query)) return weight + 200
-  return weight + 150
+  const padded = ` ${text} `
+  const wholeWord = tokens.every(token => !hanScript.test(token) && padded.includes(` ${token} `))
+  return weight + (text.includes(query) ? 200 : 150) + (wholeWord ? 16 : 0)
+}
+
+/**
+ * Score for a field that only matches through synonyms: every typed unit is
+ * present either literally or as a synonym. Always below the lowest literal
+ * score (180 + 150), so a literal hit anywhere outranks it.
+ */
+function synonymFieldRelevance(
+  plugin: RegistryPlugin,
+  value: string | undefined,
+  units: QueryUnit[],
+  weight: number,
+): number {
+  if (!value) return 0
+  const text = cachedPluginSearchText(plugin, value)
+  if (text === '') return 0
+  const ok = units.every(unit => unit.words.every(word => text.includes(word)) || unit.alts.some(match => match(text)))
+  return ok ? Math.floor(weight / 10) : 0
 }
 
 /**
  * Search ranking is field-aware rather than a popularity-only filter:
- * package identities outrank owners, descriptions, and categories. The
- * selected popularity/date sort remains the tie-breaker between equally
- * relevant entries.
+ * package identities outrank owners, descriptions, and categories. Words found only through the synonym
+ * table (通知 -> 推送) rank below every literal hit. The selected
+ * popularity/date sort remains the tie-breaker between equally relevant
+ * entries.
  */
 function pluginRelevance(
   plugin: RegistryPlugin,
   query: string,
   tokens: string[],
+  units: QueryUnit[],
   lang: string,
   categories: Record<string, LocalizedText> | undefined,
 ): number {
@@ -683,15 +971,37 @@ function pluginRelevance(
   const categoryIds = pluginCategories(plugin)
   const categoryLabels = categoryIds.flatMap(category => Object.values(categories?.[category] ?? {}))
 
-  return Math.max(
-    fieldRelevance(plugin, plugin.name, query, tokens, 700),
-    fieldRelevance(plugin, plugin.npm ?? undefined, query, tokens, 700),
-    fieldRelevance(plugin, plugin.owner, query, tokens, 400),
-    fieldRelevance(plugin, preferredDescription, query, tokens, 280),
-    ...otherDescriptions.map(value => fieldRelevance(plugin, value, query, tokens, 240)),
-    ...categoryIds.map(value => fieldRelevance(plugin, value, query, tokens, 180)),
-    ...categoryLabels.map(value => fieldRelevance(plugin, value, query, tokens, 180)),
-  )
+  const best = (scores: number[]) => Math.max(0, ...scores)
+  const kinds = [
+    best([
+      fieldRelevance(plugin, plugin.name, query, tokens, WEIGHT_NAME),
+      fieldRelevance(plugin, plugin.npm ?? undefined, query, tokens, WEIGHT_NAME),
+    ]),
+    fieldRelevance(plugin, plugin.owner, query, tokens, WEIGHT_OWNER),
+    best([
+      fieldRelevance(plugin, preferredDescription, query, tokens, WEIGHT_PREFERRED_DESCRIPTION),
+      ...otherDescriptions.map(value => fieldRelevance(plugin, value, query, tokens, WEIGHT_OTHER_DESCRIPTION)),
+    ]),
+    best([
+      ...categoryIds.map(value => fieldRelevance(plugin, value, query, tokens, WEIGHT_CATEGORY)),
+      ...categoryLabels.map(value => fieldRelevance(plugin, value, query, tokens, WEIGHT_CATEGORY)),
+    ]),
+  ]
+  const literal = Math.max(...kinds)
+  if (literal > 0) {
+    return literal
+  }
+
+  if (!units.some(unit => unit.alts.length > 0)) return 0
+  return best([
+    synonymFieldRelevance(plugin, plugin.name, units, WEIGHT_NAME),
+    synonymFieldRelevance(plugin, plugin.npm ?? undefined, units, WEIGHT_NAME),
+    synonymFieldRelevance(plugin, plugin.owner, units, WEIGHT_OWNER),
+    synonymFieldRelevance(plugin, preferredDescription, units, WEIGHT_PREFERRED_DESCRIPTION),
+    ...otherDescriptions.map(value => synonymFieldRelevance(plugin, value, units, WEIGHT_OTHER_DESCRIPTION)),
+    ...categoryIds.map(value => synonymFieldRelevance(plugin, value, units, WEIGHT_CATEGORY)),
+    ...categoryLabels.map(value => synonymFieldRelevance(plugin, value, units, WEIGHT_CATEGORY)),
+  ])
 }
 
 /** Compare two already-filtered entries using the user's selected sort. */
@@ -732,15 +1042,16 @@ function comparePlugins(a: RegistryPlugin, b: RegistryPlugin, sort: string): num
 export function visiblePlugins(plugins: RegistryPlugin[], options: ListQuery): RegistryPlugin[] {
   const query = searchText(options.query)
   const tokens = query.split(' ').filter(Boolean)
+  const units = queryUnits(query, tokens)
   const scored = plugins.flatMap((plugin, index) => {
     if (isMarketItself(plugin)) return []
     const categories = pluginCategories(plugin)
     if (options.category !== 'all' && !categories.includes(options.category)) return []
+    if (options.source !== undefined && options.source !== 'all' && (plugin.source?.id ?? 'public') !== options.source) return []
     if (options.sinceDays !== undefined && !withinDays(plugin.added, options.sinceDays)) return []
-    const compatibilityKey = hostCompatibilityKey(plugin)
-    if (options.compatibleWithHost === true && compatibilityKey !== null
-      && options.hostCompatibility?.[compatibilityKey]?.status === 'incompatible') return []
-    const relevance = query === '' ? 0 : pluginRelevance(plugin, query, tokens, options.lang, options.categories)
+    const compatibilityKey = options.compatibleWithHost === true ? hostCompatibilityKey(plugin) : null
+    if (compatibilityKey !== null && options.hostCompatibility?.[compatibilityKey]?.status === 'incompatible') return []
+    const relevance = query === '' ? 0 : pluginRelevance(plugin, query, tokens, units, options.lang, options.categories)
     return relevance === 0 && query !== '' ? [] : [{ plugin, relevance, index }]
   })
 
@@ -947,12 +1258,38 @@ function entryRepoIds(plugin: RegistryPlugin): Set<string> {
 function repoRoots(ids: ReadonlySet<string>): Set<string> {
   return new Set([...ids].map(id => id.split('#path:/')[0]!))
 }
-function sameSourceConflict(plugin: RegistryPlugin, spec: string, repoIdentities: readonly string[] = []): boolean {
-  const entry = repoRoots(entryRepoIds(plugin))
+/**
+ * An entry's repository roots, per entry object. A pure function of an object
+ * that outlives every call, like `entryIdCache` above, and asked about every
+ * entry on every pass of the installed matching (#1097).
+ */
+const entryRootCache = new WeakMap<RegistryPlugin, Set<string>>()
+
+function entryRoots(plugin: RegistryPlugin): Set<string> {
+  const cached = entryRootCache.get(plugin)
+  if (cached !== undefined) return cached
+  const roots = repoRoots(entryRepoIds(plugin))
+  entryRootCache.set(plugin, roots)
+  return roots
+}
+
+/**
+ * `sameSourceConflict` for ONE dependency against many entries: the
+ * dependency's half is built once, not once per entry (#1097).
+ */
+function sourceConflictWith(spec: string, repoIdentities: readonly string[] = []): (plugin: RegistryPlugin) => boolean {
   const dep = repoRoots(depRepoIds(spec, repoIdentities))
-  if (entry.size === 0 || dep.size === 0) return false
-  for (const id of dep) if (entry.has(id)) return false
-  return true
+  if (dep.size === 0) return () => false
+  return (plugin) => {
+    const entry = entryRoots(plugin)
+    if (entry.size === 0) return false
+    for (const id of dep) if (entry.has(id)) return false
+    return true
+  }
+}
+
+function sameSourceConflict(plugin: RegistryPlugin, spec: string, repoIdentities: readonly string[] = []): boolean {
+  return sourceConflictWith(spec, repoIdentities)(plugin)
 }
 
 function repoHintMatches(plugin: RegistryPlugin, hints: readonly string[]): boolean {
@@ -1009,6 +1346,27 @@ function looseMatches(plugin: RegistryPlugin, name: string): boolean {
   return false
 }
 
+// A Release URL identifies the repo and asset, but not a monorepo subpath.
+// Discover checks every visible card. Resolve each archive once per catalog,
+// and keep the installed package's source evidence out of this shared cache.
+const releaseEntryCache = new WeakMap<RegistryPlugin[], Map<string, RegistryPlugin | null>>()
+
+function uniqueReleaseEntry(plugins: RegistryPlugin[], spec: string): RegistryPlugin | undefined {
+  if (!spec.startsWith('https://github.com/') || !spec.includes('/releases/')) return undefined
+  let bySpec = releaseEntryCache.get(plugins)
+  if (bySpec === undefined) {
+    bySpec = new Map()
+    releaseEntryCache.set(plugins, bySpec)
+  }
+  const cached = bySpec.get(spec)
+  if (cached !== undefined) return cached ?? undefined
+  const matches = plugins.filter(plugin =>
+    typeof plugin.tarball === 'string' && catalogReleaseSourceOf(spec, plugin) !== null)
+  const entry = matches.length === 1 ? matches[0] : undefined
+  bySpec.set(spec, entry ?? null)
+  return entry
+}
+
 /** The installed dependency name a registry entry corresponds to, or null. */
 export function matchInstalledName(
   plugin: RegistryPlugin,
@@ -1031,12 +1389,23 @@ export function matchInstalledName(
       if (entry !== null && entry.url === plugin.url) return name
       continue
     }
+    const archive = plugins === undefined ? undefined : uniqueReleaseEntry(plugins, specStr)
+    if (archive !== undefined) {
+      if (archive.url === plugin.url && !sameSourceConflict(plugin, specStr, repos)) return name
+      continue
+    }
     if (depRepoIds(specStr, repos).size === 0 && plugins !== undefined && looseMatchCount(plugins, name) > 1
       && !repoHintMatches(plugin, repoHints[name] ?? [])) continue
-    if (sameSourceConflict(plugin, specStr, repos)) continue
+    // The cheap test first: identities meet for a handful of installed
+    // dependencies at most, and only those can be a source conflict (#1097).
+    // Both terms are pure and the result is their conjunction, so the order
+    // changes nothing but the cost.
+    let meets = false
     for (const id of depIdentities(name, specStr, repos)) {
-      if (ids.has(id)) return name
+      if (ids.has(id)) { meets = true; break }
     }
+    if (!meets || sameSourceConflict(plugin, specStr, repos)) continue
+    return name
   }
   return null
 }
@@ -1054,10 +1423,30 @@ export function entryForDep(
     if (hinted === undefined) return undefined
   }
   const ids = depIdentities(name, String(spec), repoIdentities)
+  const conflicts = sourceConflictWith(String(spec), repoIdentities)
+  // A monorepo subpackage manifest states the parent repository plus a
+  // `directory`, so its identity list carries BOTH `owner/repo` and
+  // `owner/repo#path:/sub`. The bare half also names the collection output
+  // root row, and that row almost always comes first in the catalog — so a
+  // single `find()` below answers a subpackage with the root row, and its
+  // card shows the root plugin description and version. An exact `#path:`
+  // hit cannot be ambiguous, so it decides first; the bare-repo pass stays
+  // as the fallback for manifests that declare no `repository.directory`.
+  const subpaths = new Set([...ids].filter(id => id.includes("#path:/")))
+  if (subpaths.size > 0) {
+    const exact = plugins.find((plugin) => {
+      if (conflicts(plugin)) return false
+      for (const id of entryIdentities(plugin)) if (subpaths.has(id)) return true
+      return false
+    })
+    if (exact !== undefined) return exact
+  }
   return plugins.find((plugin) => {
-    if (sameSourceConflict(plugin, String(spec), repoIdentities)) return false
-    for (const id of entryIdentities(plugin)) if (ids.has(id)) return true
-    return false
+    // Identity first: it rejects nearly every entry for a few set lookups,
+    // and only the survivors can be a source conflict (#1097).
+    let meets = false
+    for (const id of entryIdentities(plugin)) if (ids.has(id)) { meets = true; break }
+    return meets && !conflicts(plugin)
   })
 }
 
@@ -1244,19 +1633,27 @@ export interface ScreenshotRejection {
 /** The single acceptance rule: the URL to load, or the sentence explaining the refusal. */
 type ScreenshotGate = { ok: true; src: string } | { ok: false; reason: string }
 
-function gateScreenshot(value: unknown): ScreenshotGate {
+function gateScreenshot(value: unknown, anyHost = false): ScreenshotGate {
   if (typeof value !== 'string') return { ok: false, reason: 'not a string' }
+  // An organization that forbids outside images: only the page's own origin.
+  if (!orgPolicy().externalImages) {
+    if (!imageAllowed(value)) return { ok: false, reason: 'blocked by your organization' }
+    if (/\.svg$/iu.test(value.split(/[?#]/u)[0]!)) return { ok: false, reason: 'svg is not rendered' }
+    return { ok: true, src: value }
+  }
   let parsed: URL
   try { parsed = new URL(value) } catch { return { ok: false, reason: 'not a parseable URL' } }
   if (parsed.protocol !== 'https:') return { ok: false, reason: 'not https' }
-  if (!SCREENSHOT_HOSTS.has(parsed.hostname)) return { ok: false, reason: `host not allowlisted (${parsed.hostname})` }
+  // An entry from an added catalog may show images from its own hosts: the
+  // catalog is the organization's (or the user's) own choice, not README text.
+  if (!anyHost && !SCREENSHOT_HOSTS.has(parsed.hostname)) return { ok: false, reason: `host not allowlisted (${parsed.hostname})` }
   if (/\.svg$/iu.test(parsed.pathname)) return { ok: false, reason: 'svg is not rendered' }
   return { ok: true, src: value }
 }
 
 /** Return one safe screenshot URL without applying the public list limit. */
-function safeScreenshot(value: unknown): string | null {
-  const gate = gateScreenshot(value)
+function safeScreenshot(value: unknown, anyHost = false): string | null {
+  const gate = gateScreenshot(value, anyHost)
   return gate.ok ? gate.src : null
 }
 
@@ -1265,8 +1662,13 @@ function safeScreenshot(value: unknown): string | null {
  * screenshots (an icon URL is still a request carrying the user's IP) and
  * raster-only, because an SVG tile is a document, not an image.
  */
-export function safeIcon(value: unknown): string | null {
-  return safeScreenshot(value)
+export function safeIcon(value: unknown, anyHost = false): string | null {
+  return safeScreenshot(value, anyHost)
+}
+
+/** Whether a screenshot URL is on one of the public image hosts (the only ones a resizing service may be handed). */
+export function isPublicImageHost(url: string): boolean {
+  try { return SCREENSHOT_HOSTS.has(new URL(url).hostname) } catch { return false }
 }
 
 /**
@@ -1308,13 +1710,13 @@ export function releaseNotesHttpsImage(line: string): { alt: string; src: string
  */
 export function safeScreenshots(
   urls: unknown,
-  options: { onReject?: (rejection: ScreenshotRejection) => void } = {},
+  options: { onReject?: (rejection: ScreenshotRejection) => void; anyHost?: boolean } = {},
 ): string[] {
   if (!Array.isArray(urls)) return []
-  const { onReject } = options
+  const { onReject, anyHost } = options
   const safe: string[] = []
   for (const value of urls) {
-    const gate = gateScreenshot(value)
+    const gate = gateScreenshot(value, anyHost === true)
     if (!gate.ok) {
       onReject?.({ value, reason: gate.reason })
       continue
@@ -1543,11 +1945,14 @@ export function pluginScreenshotCandidates(plugin: RegistryPlugin): Promise<Scre
   // broken tiles, so on that network the strip is simply absent.
   if (marketOffline()) return Promise.resolve([])
   const refused: ScreenshotRejection[] = []
-  const curated = safeScreenshots(plugin.screenshots, { onReject: rejection => { refused.push(rejection) } })
+  const curated = safeScreenshots(plugin.screenshots, { anyHost: plugin.source !== undefined, onReject: rejection => { refused.push(rejection) } })
   if (refused.length > 0) warnRefusedCuratedScreenshots(plugin, refused)
   if (curated.length > 0) {
     return Promise.resolve(curated.map((src, order) => ({ src, order, semanticScore: 1_000 - order, curated: true })))
   }
+  // README images come from GitHub: nothing to ask when the organization
+  // allows no outside contact, or the entry is not a GitHub repository.
+  if (!orgPolicy().externalImages) return Promise.resolve([])
   const m = /^https:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\/tree\/[^/]+\/(.+?))?\/?$/.exec(plugin.url)
   if (m === null) return Promise.resolve([])
   const [, owner, repo, subpath = null] = m
@@ -1739,8 +2144,8 @@ export function localizeBilingualList(parts: string[], lang: 'zh' | 'en'): strin
  * The repository name IS the plugin name in the ordinary case, because a
  * repository holding one plugin is named after it. Only the compound form
  * needs unpicking. Prefer its mapped npm package when available: a generic
- * directory such as `plugin` is not the product name. Without that mapping,
- * keep the directory-leaf fallback for source-only entries.
+ * directory such as `plugin` is not the product name. For a source-only entry,
+ * use the repository name when its directory leaf is empty or generic.
  *
  * Not a substitute for the identity: every key, lookup and install still
  * uses `name` unchanged.
@@ -1751,9 +2156,7 @@ export function pluginName(name: string, npm?: string | null): string {
   if (typeof npm === 'string' && npm.trim() !== '') return npm.trim()
   const sub = name.slice(hash + 1)
   const leaf = sub.slice(sub.lastIndexOf('/') + 1)
-  // A sub-path that is empty or trailing-slashed tells us nothing; the
-  // repository half is a better answer than an empty title.
-  return leaf === '' ? name.slice(0, hash) : leaf
+  return leaf === '' || /^(?:dsh|plugin)$/i.test(leaf) ? name.slice(0, hash) : leaf
 }
 
 /**
@@ -1793,6 +2196,11 @@ export function blockAliases(plugin: Pick<RegistryPlugin, 'name' | 'npm'>, insta
  */
 export function formatCount(n: number): string {
   if (!Number.isFinite(n) || n < 1000) return String(n)
+  // 3742.4k reads as noise; past a million, count in millions.
+  if (n >= 999_950) {
+    const m = Math.round(n / 100_000) / 10
+    return `${Number.isInteger(m) ? m.toFixed(0) : m.toFixed(1)}M`
+  }
   const k = Math.round(n / 100) / 10
   return `${Number.isInteger(k) ? k.toFixed(0) : k.toFixed(1)}k`
 }
@@ -1811,5 +2219,191 @@ export function catalogEntryForInstalled(
   if (/^(?:link|file):/i.test(spec)) {
     return findCatalogEntryForLocal(plugins, name, repoIdentities, repoHints) ?? undefined
   }
+  const archive = uniqueReleaseEntry(plugins, spec)
+  if (archive !== undefined && !sameSourceConflict(archive, spec, repoIdentities)) return archive
   return entryForDep(plugins, name, spec, repoIdentities, repoHints)
+}
+
+/**
+ * When the market installed or updated a package (#1142/#1121), as sent by
+ * `/dsh-market/installed`. Both are ISO 8601 and both may be absent — the
+ * absent one is a fact, not a zero.
+ */
+export interface InstallStamp {
+  installedAt?: string
+  updatedAt?: string
+}
+
+/** How the installed list is ordered. Its own set — see `installedSort`. */
+export type InstalledSort = 'default' | 'name' | 'newest' | 'oldest'
+
+/** The date a row shows, in the reader's own timezone; null when unknown. */
+export function installedDateText(stamp: string | undefined): string | null {
+  if (stamp === undefined) return null
+  const at = new Date(stamp)
+  if (Number.isNaN(at.getTime())) return null
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${String(at.getFullYear())}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`
+}
+
+function installedAtMs(stamp: string | undefined): number | null {
+  if (stamp === undefined) return null
+  const at = Date.parse(stamp)
+  return Number.isFinite(at) ? at : null
+}
+
+/**
+ * Order two installed rows by the chosen field.
+ *
+ * `default` answers 0 on purpose: the list already has an order that means
+ * something (a plugin that is off sinks below every one that is on, #745),
+ * and the caller applies that first. This only decides what happens INSIDE
+ * those groups.
+ *
+ * A row with no install time goes last in BOTH directions. "Sort by install
+ * time" cannot place something whose time nobody recorded, and flipping the
+ * arrow must not lift a guess above a fact — the whole point of showing `—`
+ * is that the market says when it does not know.
+ */
+export function compareInstalledRows(
+  sort: InstalledSort,
+  a: { name: string; installedAt?: string },
+  b: { name: string; installedAt?: string },
+): number {
+  if (sort === 'default') return 0
+  if (sort === 'name') return a.name.localeCompare(b.name)
+  const left = installedAtMs(a.installedAt)
+  const right = installedAtMs(b.installedAt)
+  if (left === null && right === null) return a.name.localeCompare(b.name)
+  if (left === null) return 1
+  if (right === null) return -1
+  if (left === right) return a.name.localeCompare(b.name)
+  return sort === 'newest' ? right - left : left - right
+}
+
+/**
+ * Which column each card goes to, given the cards' measured heights in rank
+ * order. All but the last few go to the column that is shortest so far, which
+ * keeps the ranking reading top-down; the last few are tried in every
+ * arrangement and the one whose columns end closest together wins, because
+ * that is where a ragged bottom edge shows (at most 3^9 arrangements).
+ * Incomplete measurements preserve the original ranked deal. Equally good
+ * layouts favour the earlier ranks' shortest-column assignments, rather than
+ * whichever mirrored/reordered arrangement the enumeration happened to visit.
+ */
+export function balanceColumns(
+  heights: readonly number[],
+  columns: number,
+  gap = 10,
+  initialDepths?: readonly number[],
+): number[] {
+  // No reliable heights (e.g. a hidden container or a layout-less DOM) means
+  // there is no evidence that reordering the ranked columns will improve them.
+  for (const measured of heights) {
+    if (!Number.isFinite(measured) || measured <= 0) {
+      return Array.from({ length: heights.length }, (_item, index) => index % columns)
+    }
+  }
+  const tail = Math.min(heights.length, columns === 2 ? 12 : 9)
+  const head = heights.length - tail
+  const height = (index: number): number => (heights[index] ?? 0) + gap
+  const depth = Array.from({ length: columns }, (_value, column) => {
+    const start = initialDepths?.[column]
+    return typeof start === 'number' && Number.isFinite(start) && start > 0 ? start : 0
+  })
+  const placeShortest = (index: number, depths: number[]): number => {
+    let shortest = 0
+    for (let column = 1; column < columns; column += 1) if (depths[column]! < depths[shortest]!) shortest = column
+    depths[shortest]! += height(index)
+    return shortest
+  }
+  const placed = Array.from({ length: head }, (_item, index) => placeShortest(index, depth))
+  const greedyDepth = depth.slice()
+  const greedy = Array.from({ length: tail }, (_item, slot) => placeShortest(head + slot, greedyDepth))
+  let best = greedy
+  let bestSpread = Math.max(...greedyDepth) - Math.min(...greedyDepth)
+  // Compare the first differing rank against the greedy assignment. If
+  // neither matches it (three columns), fall back to the lower column.
+  const prefersRank = (picks: number[], current: number[]): boolean => {
+    for (let slot = 0; slot < tail; slot += 1) {
+      if (picks[slot] === current[slot]) continue
+      if (picks[slot] === greedy[slot]) return true
+      if (current[slot] === greedy[slot]) return false
+      return picks[slot]! < current[slot]!
+    }
+    return false
+  }
+  for (let code = 0; code < columns ** tail; code += 1) {
+    const trial = depth.slice()
+    const picks: number[] = []
+    for (let slot = 0, rest = code; slot < tail; slot += 1, rest = Math.floor(rest / columns)) {
+      const column = rest % columns
+      picks.push(column)
+      trial[column]! += height(head + slot)
+    }
+    const spread = Math.max(...trial) - Math.min(...trial)
+    if (spread < bestSpread - 1 || (spread === bestSpread && prefersRank(picks, best))) {
+      bestSpread = spread
+      best = picks
+    }
+  }
+  return [...placed, ...best]
+}
+
+/** Masonry column count for a given content width. `maxColumns` caps Discover(3) vs Installed(2). */
+export function masonryColumnCount(width: number, maxColumns: number, minColWidth = 290, minColumns = 1): number {
+  if (!Number.isFinite(width) || width <= 0) return minColumns
+  const fitted = Math.floor((width + 10) / minColWidth)
+  return Math.min(maxColumns, Math.max(minColumns, fitted))
+}
+
+/** The same version the update action will request. */
+export function offeredUpdateVersion(status: UpdateStatus): string | null {
+  return status.compatibleVersion ?? status.eligibleVersion ?? status.latest ?? null
+}
+
+export function hostUpdateBlockedText(blocked: NonNullable<UpdateStatus['hostUpdateBlocked']>, t: Translate): string {
+  return blocked.requirement === null
+    ? t('hostUpdateBlockedUnknown').replace('{0}', blocked.version)
+    : t('hostUpdateBlockedRequirement').replace('{0}', blocked.version).replace('{1}', blocked.requirement)
+}
+
+/** Whether the blocked update has a known safety-wait end for display. */
+export function profileBlockedEndKnown(blocked: { readyAt: string | null }): boolean {
+  return blocked.readyAt !== null && Number.isFinite(Date.parse(blocked.readyAt))
+}
+
+/**
+ * The one plain sentence for "another release in this profile is still inside
+ * the safety wait" (#1252): what to wait for, and until when. When no end can
+ * be verified, explain the uncertainty instead of promising that waiting helps (#1363).
+ * @param blocked - the blocker the server named.
+ * @param t - the locale lookup; `{0}` package, `{1}` version, `{2}` time.
+ * @param now - injectable for tests.
+ */
+export function profileBlockedText(
+  blocked: { name: string; version: string; readyAt: string | null },
+  t: (key: string) => string,
+  now = new Date(),
+): string {
+  const ready = blocked.readyAt === null ? Number.NaN : Date.parse(blocked.readyAt)
+  if (!Number.isFinite(ready)) {
+    return t('profileBlockedNoteUnknown').replace('{0}', blocked.name).replace('{1}', blocked.version)
+  }
+  const at = new Date(ready)
+  const time = new Intl.DateTimeFormat(undefined, {
+    ...(at.toDateString() === now.toDateString() ? {} : { month: '2-digit', day: '2-digit' }),
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(at)
+  return t('profileBlockedNote').replace('{0}', blocked.name).replace('{1}', blocked.version).replace('{2}', time)
+}
+
+/** Whether a blocker still holds at `now`; an unknown end is believed until the server says otherwise. */
+export function profileBlockStillHolds(blocked: { readyAt: string | null } | null | undefined, now = Date.now()): boolean {
+  if (blocked === null || blocked === undefined) return false
+  if (blocked.readyAt === null) return true
+  const ready = Date.parse(blocked.readyAt)
+  return !Number.isFinite(ready) || ready > now
 }

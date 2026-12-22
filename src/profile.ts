@@ -4,11 +4,12 @@
  * functions of the directory contents; no processes, no network.
  */
 
-import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { JSON_SCHEMA, load } from 'js-yaml'
+import { writeFileAtomicSync } from './atomic-write.ts'
 import { findDshInstallDir } from './dsh-install.ts'
 import { resolveDshHome } from './home-paths.ts'
 import { catalogRepoKey, githubRemoteIdentities, githubRepoIdentities, hostedRepoKey, isGenerationLink, isGitHostedSpec, lookupRepoFromUrl, repoOfTarget } from './sources.ts'
@@ -43,31 +44,75 @@ export function profileDir(profile: string, explicitDir?: string): string {
 }
 
 /**
- * The in-box bundles dsh's profile templates install themselves — the ONLY
- * names the market hides from the installed list. Community plugins may
- * legitimately publish under the official scope (#28), so a whole-scope
- * filter would make them invisible and fail install validation.
+ * The in-box bundles dsh's profile templates install themselves. Community
+ * plugins may legitimately publish under the official scope (#28), so a
+ * whole-scope filter would make them invisible and fail install validation.
  * (Diagnosis and fix proposed in #28 by @Lograthmic.)
  */
 export const INBOX_BUNDLES = new Set([
   '@deepseek-ai/dsh-base',
   '@deepseek-ai/dsh-web-app',
   '@deepseek-ai/dsh-headless',
+  '@deepseek-ai/dsh-acp-app',
+  '@deepseek-ai/dsh-sdk-app',
 ])
+
+/**
+ * DSH Desktop's own built-in plugins live in the profile as local `link:` /
+ * `file:` dependencies into the app's resources. They ship with the desktop
+ * app, not with the user's plugin list, and the market cannot update, disable
+ * or uninstall them (#1761).
+ *
+ * Match exact package names, never a `dsh-tauri-*` prefix: real community
+ * plugins such as `dsh-tauri-monitor` and `dsh-tauri-turnrewind` share that
+ * prefix. Requiring a local spec also keeps a same-named package installed
+ * from npm or GitHub visible.
+ */
+const DESKTOP_BUILTIN_PLUGINS = new Set([
+  'dsh-tauri',
+  'dsh-tauri-archive',
+  'dsh-tauri-bundle',
+  'dsh-tauri-config',
+  'dsh-tauri-extension',
+  'dsh-tauri-model',
+  'dsh-tauri-notification',
+  'dsh-tauri-remote',
+  'dsh-tauri-ui',
+])
+
+export function isDesktopBuiltinPlugin(name: string, spec: string | undefined): boolean {
+  return DESKTOP_BUILTIN_PLUGINS.has(name)
+    && spec !== undefined
+    && /^(?:link|file):/i.test(spec)
+}
 
 /** Community dependencies of the profile (in-box bundles filtered out). */
 export function readInstalled(profile: string, explicitDir?: string): Record<string, string> {
+  return readInstalledAndBundles(profile, explicitDir).installed
+}
+
+/**
+ * Community dependencies and `dsh.profile.bundles` parsed from one read of the
+ * profile manifest (#1463).
+ */
+export function readInstalledAndBundles(
+  profile: string,
+  explicitDir?: string,
+): { installed: Record<string, string>; bundles: string[] } {
   try {
     const manifest = JSON.parse(readFileSync(join(profileDir(profile, explicitDir), 'package.json'), 'utf8')) as {
       dependencies?: Record<string, string>
+      dsh?: { profile?: { bundles?: unknown } }
     }
     const installed: Record<string, string> = {}
     for (const [name, spec] of Object.entries(manifest.dependencies ?? {})) {
-      if (!INBOX_BUNDLES.has(name)) installed[name] = spec
+      if (!INBOX_BUNDLES.has(name) && !isDesktopBuiltinPlugin(name, spec)) installed[name] = spec
     }
-    return installed
+    const rawBundles = manifest.dsh?.profile?.bundles
+    const bundles = Array.isArray(rawBundles) ? rawBundles.filter((name): name is string => typeof name === 'string') : []
+    return { installed, bundles }
   } catch {
-    return {}
+    return { installed: {}, bundles: [] }
   }
 }
 
@@ -698,6 +743,42 @@ export interface InstalledRepoEvidence {
  * hint (there is no checkout to read for a registry install) and the local
  * source directory walk.
  */
+/**
+ * Files whose stat changes can alter a `file:` / `link:` package's manifest or
+ * Git-origin evidence without touching the profile manifest (#1463).
+ */
+export function localPackageWatchPaths(
+  profile: string,
+  name: string,
+  spec: string,
+  explicitDir?: string,
+): string[] {
+  if (!PACKAGE_NAME_RE.test(name) || !/^(?:link|file):/i.test(spec)) return []
+  const root = profileDir(profile, explicitDir)
+  const paths = new Set<string>([join(root, 'node_modules', name, 'package.json')])
+  const sourceDir = localSpecDirectory(root, spec)
+  const installedDir = installedPackageDirectory(root, name)
+  if (installedDir !== null) paths.add(join(installedDir, 'package.json'))
+  if (sourceDir !== null) paths.add(join(sourceDir, 'package.json'))
+  const checkoutDir = sourceDir ?? (installedDir !== null && /^link:/i.test(spec) ? installedDir : null)
+  if (checkoutDir !== null) {
+    let current = checkoutDir
+    while (true) {
+      const marker = join(current, '.git')
+      if (existsSync(marker)) {
+        paths.add(marker)
+        const config = gitConfigPath(marker, current)
+        if (config !== null) paths.add(config)
+        break
+      }
+      const parent = dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+  }
+  return [...paths]
+}
+
 export function readInstalledRepoEvidence(
   profile: string,
   name: string,
@@ -818,20 +899,47 @@ function archivePath(raw: string): string {
  * the user never installed. `hostedRepoKey` builds the same key from a
  * spec, and is how callers should look one up.
  */
-export function readLockCommits(profile: string, explicitDir?: string): Map<string, string> {
+/** Parse archive-tarball commits from an already-read `pnpm-lock.yaml` (#1463). */
+export function lockCommitsFromText(lock: string): Map<string, string> {
   const commits = new Map<string, string>()
-  try {
-    const lock = readFileSync(join(profileDir(profile, explicitDir), 'pnpm-lock.yaml'), 'utf8')
-    for (const shape of ARCHIVE_COMMIT_SHAPES) {
-      for (const m of lock.matchAll(shape)) {
-        // codeload is GitHub's download host, not a repository host of its
-        // own: the identity of `codeload.github.com/o/r` is `github.com/o/r`.
-        const host = m[1]!.toLowerCase() === 'codeload.github.com' ? 'github.com' : m[1]!.toLowerCase()
-        commits.set(`${host}/${archivePath(m[2]!).toLowerCase()}`, m[3]!.toLowerCase())
-      }
+  for (const shape of ARCHIVE_COMMIT_SHAPES) {
+    for (const m of lock.matchAll(shape)) {
+      // codeload is GitHub's download host, not a repository host of its
+      // own: the identity of `codeload.github.com/o/r` is `github.com/o/r`.
+      const host = m[1]!.toLowerCase() === 'codeload.github.com' ? 'github.com' : m[1]!.toLowerCase()
+      commits.set(`${host}/${archivePath(m[2]!).toLowerCase()}`, m[3]!.toLowerCase())
     }
-  } catch { /* no lockfile — no git installs to report */ }
+  }
   return commits
+}
+
+export function readLockCommits(profile: string, explicitDir?: string): Map<string, string> {
+  try {
+    return lockCommitsFromText(readFileSync(join(profileDir(profile, explicitDir), 'pnpm-lock.yaml'), 'utf8'))
+  } catch { /* no lockfile — no git installs to report */ }
+  return new Map()
+}
+
+/**
+ * The repository key and commit an archive tarball URL names, or null for a
+ * URL none of the supported hosts serves.
+ *
+ * The same shapes `readLockCommits` scans for, applied to one URL: a
+ * `resolution:` block records the archive it fetched, and that URL is the
+ * only place the commit appears in it.
+ */
+function archiveIdentityOf(url: string): { key: string, commit: string } | null {
+  for (const shape of ARCHIVE_COMMIT_SHAPES) {
+    // These patterns are global for `matchAll` above; `exec` advances
+    // `lastIndex`, so both ends are reset rather than shared.
+    shape.lastIndex = 0
+    const m = shape.exec(url)
+    shape.lastIndex = 0
+    if (m === null) continue
+    const host = m[1]!.toLowerCase() === 'codeload.github.com' ? 'github.com' : m[1]!.toLowerCase()
+    return { key: `${host}/${archivePath(m[2]!).toLowerCase()}`, commit: m[3]!.toLowerCase() }
+  }
+  return null
 }
 
 /**
@@ -844,6 +952,16 @@ export function readLockCommits(profile: string, explicitDir?: string): Map<stri
  * when the spec names no subpath while several entries of that remote do,
  * there is no answer rather than the first sibling's commit (#632).
  *
+ * A `type: git` block is not the only shape: every host the market supports
+ * resolves its install to an archive of that host, whose resolution carries
+ * `gitHosted: true`, the commit inside `tarball:` and the subpackage in
+ * `path:` — no `commit:` and no `repo:` (#632, #637). Reading only the git
+ * block left a monorepo subpackage with no identity of its own, so callers
+ * fell back to `readLockCommits`, which keeps one slot per repository: with
+ * any sibling still on an older commit, that sibling answered for every
+ * subpackage, and an update that really happened was reported as STALE
+ * (#1296).
+ *
  * The key on both sides of the comparison is `hostedRepoKey`, the identity
  * the rest of the market already compares specs by (#851). This function
  * used to derive its own, and that second spelling lost every install pnpm
@@ -855,36 +973,60 @@ export function readLockCommits(profile: string, explicitDir?: string): Map<stri
  * refuses to roll back — the market reports "cannot confirm the commit before
  * the update" for a lockfile that states it plainly.
  */
+/** Resolve one spec's git commit from an already-read `pnpm-lock.yaml` (#1463). */
+export function gitResolutionCommitFromText(lock: string, spec: string): string | null {
+  const want = hostedRepoKey(spec)
+  if (want === null) return null
+  const wantPath = gitSubpathSelector(spec)
+  const matches: string[] = []
+  for (const m of lock.matchAll(
+    /resolution:\s*\{([^}]*)\}/g,
+  )) {
+    const body = m[1]!
+    const commit = /\bcommit:\s*([0-9a-f]{40})\b/i.exec(body)
+    const repo = /\brepo:\s*([^\s,}]+)/.exec(body)
+    let recorded: string | null = null
+    let fromArchive = false
+    if (commit !== null && repo !== null) {
+      if (hostedRepoKey(repo[1]!) === want) recorded = commit[1]!.toLowerCase()
+    } else {
+      const archive = archiveIdentityOf(/\btarball:\s*([^,}]+)/.exec(body)?.[1].trim() ?? '')
+      if (archive !== null && archive.key === want) {
+        recorded = archive.commit
+        fromArchive = true
+      }
+    }
+    if (recorded === null) continue
+    const rawPath = /\bpath:\s*([^\s,}]+)/.exec(body)?.[1]
+    const entryPath = rawPath === undefined ? null : rawPath.replace(/^\/+|\/+$/g, '').toLowerCase() || null
+    if (wantPath !== null) {
+      if (entryPath === wantPath) return recorded
+      continue
+    }
+    // An archive entry is one subpackage, named by its `path:`. A spec that
+    // names no subpath is that repository's root, not the sibling pnpm
+    // happened to list last.
+    if (fromArchive && entryPath !== null) continue
+    matches.push(recorded)
+  }
+  // Exactly one entry for this remote is an identity; several are siblings
+  // of one monorepo and none of them is THIS package's commit.
+  return matches.length === 1 ? matches[0]! : null
+}
+
 export function readGitResolutionCommit(
   profile: string,
   spec: string,
   explicitDir?: string,
 ): string | null {
-  const want = hostedRepoKey(spec)
-  if (want === null) return null
-  const wantPath = gitSubpathSelector(spec)
-  const matches: string[] = []
+  if (hostedRepoKey(spec) === null) return null
   try {
-    const lock = readFileSync(join(profileDir(profile, explicitDir), 'pnpm-lock.yaml'), 'utf8')
-    for (const m of lock.matchAll(
-      /resolution:\s*\{([^}]*)\}/g,
-    )) {
-      const body = m[1]!
-      const commit = /\bcommit:\s*([0-9a-f]{40})\b/i.exec(body)
-      const repo = /\brepo:\s*([^\s,}]+)/.exec(body)
-      if (commit === null || repo === null) continue
-      if (hostedRepoKey(repo[1]!) !== want) continue
-      const entryPath = /\bpath:\s*([^\s,}]+)/.exec(body)?.[1]?.replace(/^\/+|\/+$/g, '').toLowerCase() ?? null
-      if (wantPath !== null) {
-        if (entryPath === wantPath) return commit[1]!.toLowerCase()
-        continue
-      }
-      matches.push(commit[1]!.toLowerCase())
-    }
+    return gitResolutionCommitFromText(
+      readFileSync(join(profileDir(profile, explicitDir), 'pnpm-lock.yaml'), 'utf8'),
+      spec,
+    )
   } catch { /* no lockfile */ }
-  // Exactly one entry for this remote is an identity; several are siblings
-  // of one monorepo and none of them is THIS package's commit.
-  return matches.length === 1 ? matches[0]! : null
+  return null
 }
 
 /** The `path:` selector of a git spec, normalized for comparison. */
@@ -1010,6 +1152,11 @@ export function bundleExpressionRowIds(dir: string): string[] {
   return declaredPatchRowIds(dir, 'expressionIds')
 }
 
+/** The `group: true` rows a package gates with an expression (#1305). */
+export function bundleGroupGateRowIds(dir: string): string[] {
+  return declaredPatchRowIds(dir, 'groupGateIds')
+}
+
 /**
  * Row ids a package's own patch sources declare for one role — the loop the
  * two readers above and below share.
@@ -1027,7 +1174,7 @@ export function bundleExpressionRowIds(dir: string): string[] {
  * one (`readBundlePatchRows`) refuses the whole declaration, because the host
  * loads none of a patch it cannot read completely.
  */
-function declaredPatchRowIds(dir: string, role: 'insertedIds' | 'disabledIds' | 'expressionIds'): string[] {
+function declaredPatchRowIds(dir: string, role: 'insertedIds' | 'disabledIds' | 'expressionIds' | 'groupGateIds'): string[] {
   const ids = new Set<string>()
   const read = (file: string): void => {
     try {
@@ -1082,12 +1229,13 @@ export function shippedInsertedRowIds(dir: string): string[] {
  * answer with a literal of its own, because the host re-evaluates the
  * condition on every compose and no user-layer value can stand in for it.
  */
-export function parsePatchRows(text: string): { names: string[]; ids: string[]; insertedIds: string[]; disabledIds: string[]; expressionIds: string[] } {
+export function parsePatchRows(text: string): { names: string[]; ids: string[]; insertedIds: string[]; disabledIds: string[]; expressionIds: string[]; groupGateIds: string[] } {
   const names: string[] = []
   const ids: string[] = []
   const insertedIds: string[] = []
   const disabledIds: string[] = []
   const expressionIds: string[] = []
+  const groupGateIds: string[] = []
   {
     // CRLF too, for consistency with the hot-mount parser, which a
     // Windows-authored patch genuinely broke. Here it changes no outcome
@@ -1265,6 +1413,10 @@ export function parsePatchRows(text: string): { names: string[]; ids: string[]; 
         // An expression-decided row is the third shape: neither opt-in nor
         // plain, and the market must not write over it (#1043).
         if (payloadIndent === null && rowDeclaresExpressionDisabled(i) && !expressionIds.includes(id[1])) expressionIds.push(id[1])
+        // The parent of a package's components, gated by an expression: its
+        // switch is the market's alone, because the plugins page toggles the
+        // components under it, never the group itself (#1305).
+        if (payloadIndent === null && rowDeclaresExpressionDisabled(i) && rowDeclaresGroup(i) && !groupGateIds.includes(id[1])) groupGateIds.push(id[1])
         // A top-level `- id:` row closes any open insert block: it is a
         // sibling of `- insert:`, not a member of it.
         if (insertIndent !== null && indent > insertIndent) {
@@ -1275,7 +1427,7 @@ export function parsePatchRows(text: string): { names: string[]; ids: string[]; 
       }
     }
   }
-  return { names, ids, insertedIds, disabledIds, expressionIds }
+  return { names, ids, insertedIds, disabledIds, expressionIds, groupGateIds }
 }
 
 /**
@@ -1356,9 +1508,7 @@ export function readProfileBundles(profileDirectory: string): string[] {
  * other writer in this repo serializes the manifest.
  */
 function writeManifestAtomic(manifestPath: string, manifest: unknown): void {
-  const temp = `${manifestPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  writeFileSync(temp, `${JSON.stringify(manifest, null, 2)}\n`)
-  renameSync(temp, manifestPath)
+  writeFileAtomicSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
 }
 
 /**
@@ -1384,6 +1534,45 @@ export function removeProfileBundle(profileDirectory: string, name: string): boo
   manifest.dsh ??= {}
   manifest.dsh.profile ??= {}
   manifest.dsh.profile.bundles = next
+  writeManifestAtomic(manifestPath, manifest)
+  return true
+}
+
+/** Undo one switch's removal without replacing other manifest fields or a
+ * bundle order edited by another writer. The caller holds the profile lock. */
+export function restoreRemovedProfileBundle(
+  profileDirectory: string,
+  name: string,
+  before: ProfileManifestSnapshot,
+): boolean {
+  if (!before.profileBundles.present || !Array.isArray(before.profileBundles.value)) return false
+  const previous: unknown[] = before.profileBundles.value
+  const originalIndex = previous.indexOf(name)
+  if (originalIndex === -1) return false
+  const manifestPath = join(profileDirectory, 'package.json')
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+    dependencies?: Record<string, string>
+    dsh?: { profile?: { bundles?: unknown } }
+  }
+  const profile = manifest.dsh?.profile
+  const current: unknown = profile?.bundles
+  if (profile === undefined || !Array.isArray(current) || current.includes(name)
+    || manifest.dependencies?.[name] !== before.dependencies[name]) return false
+
+  const remaining = previous.filter(entry => entry !== name)
+  if (isDeepStrictEqual(current, remaining)) {
+    profile.bundles = previous
+  } else {
+    // Nearby surviving entries keep the old position meaningful even
+    // when someone has added, removed, or moved other bundles.
+    if (previous.lastIndexOf(name) !== originalIndex) return false
+    const earlier = new Set(previous.slice(0, originalIndex))
+    const later = new Set(previous.slice(originalIndex + 1))
+    const left = current.findLastIndex(entry => earlier.has(entry))
+    const right = current.findIndex(entry => later.has(entry))
+    if ((left === -1 && right === -1) || (right !== -1 && left >= right)) return false
+    current.splice(right === -1 ? left + 1 : right, 0, name)
+  }
   writeManifestAtomic(manifestPath, manifest)
   return true
 }
@@ -1949,11 +2138,14 @@ function readReleaseAgeBlock(file: string): ReleaseAgeBlock | null {
  * nothing in the file says which main package it belongs to — guessing would
  * delete policy that may still be in effect for something installed.
  *
+ * With `keepVersion` (the update path) the rows that name that version are
+ * kept and only the older ones go.
+ *
  * @returns the entries removed, for the caller to log; empty when there is no
  *   such block, no such row, or the file cannot be read exactly (in which case
  *   it is left byte-for-byte as it was).
  */
-export function dropReleaseAgeExcludes(profile: string, name: string, explicitDir?: string): string[] {
+export function dropReleaseAgeExcludes(profile: string, name: string, explicitDir?: string, keepVersion?: string): string[] {
   const block = readReleaseAgeBlock(join(profileDir(profile, explicitDir), 'pnpm-workspace.yaml'))
   if (block === null) return []
   const { file, yaml, blockRe, eol, items } = block
@@ -1961,6 +2153,17 @@ export function dropReleaseAgeExcludes(profile: string, name: string, explicitDi
   const lines = items.flatMap(item => {
     if (item.kind === 'comment') return [item.line]
     if (item.rule.name !== name) return [item.original]
+    // After an update (#1093) only rows that do not name the installed version
+    // are stale. A row that names it stays whole — it may be the one pnpm just
+    // wrote for this very update, which the next install's age check needs. A
+    // union that also lists older versions stays too: it is kept or dropped as
+    // written, never rewritten, so nothing here can loosen the gate. A bare
+    // name already covers every version; that is a policy someone chose, not a
+    // leftover.
+    if (keepVersion !== undefined) {
+      if (item.rule.selector === null) return [item.original]
+      if (item.rule.selector.split('||').some(version => version.trim() === keepVersion)) return [item.original]
+    }
     dropped.push(item.rule.selector === null ? item.rule.name : `${item.rule.name}@${item.rule.selector}`)
     return []
   })

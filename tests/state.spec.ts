@@ -10,7 +10,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  readDisabled, readDisabledThemes, readMarketState, writeDisabled, writeDisabledThemes, writeMarketState,
+  forgetInstalled, MAX_INSTALL_TIMES, readDisabled, readDisabledThemes, readMarketState, recordInstalled, recordUpdated,
+  writeDisabled, writeDisabledThemes, writeMarketState,
 } from '../src/hot.ts'
 import {
   createGroup, deleteGroup, removeFromGroups, renameGroup, setGroupMembers,
@@ -428,7 +429,7 @@ describe('a partial write must not erase the rest of the state (#435)', () => {
     }
   })
 
-  it('stores only an OFF for the settings page and the Plugins tab (#1015)', () => {
+  it('stores both answers for the settings page entry and only an OFF for the Plugins tab (#1015)', () => {
     const dir = stateDir()
     try {
       expect(readMarketState(dir).settingsSection).toBeUndefined()
@@ -446,26 +447,29 @@ describe('a partial write must not erase the rest of the state (#435)', () => {
       expect(readMarketState(dir).settingsSection).toBe(false)
       expect(readMarketState(dir).pluginsTab).toBe(false)
 
-      // `true` is the default, so re-enabling clears the stored OFF instead
-      // of pinning today's default forever.
+      // The settings entry defaults off now, so ON is a choice and is kept;
+      // the Plugins tab still defaults on, so re-enabling clears its OFF.
       writeMarketState(dir, { ...readMarketState(dir), settingsSection: true, pluginsTab: true })
-      expect(readMarketState(dir).settingsSection).toBeUndefined()
+      expect(readMarketState(dir).settingsSection).toBe(true)
       expect(readMarketState(dir).pluginsTab).toBeUndefined()
-      expect('settingsSection' in readRaw(dir)).toBe(false)
+      expect(readRaw(dir).settingsSection).toBe(true)
       expect('pluginsTab' in readRaw(dir)).toBe(false)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  it('reads anything but a literal false as the page entries being shown', () => {
+  it('reads anything but a boolean as no settings-entry answer, and anything but false as the Plugins tab shown', () => {
     const dir = stateDir()
     try {
-      for (const value of ['false', 0, null, {}, true]) {
+      for (const value of ['false', 0, null, {}]) {
         writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({ settingsSection: value, pluginsTab: value }))
         expect(readMarketState(dir).settingsSection).toBeUndefined()
         expect(readMarketState(dir).pluginsTab).toBeUndefined()
       }
+      writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({ settingsSection: true, pluginsTab: true }))
+      expect(readMarketState(dir).settingsSection).toBe(true)
+      expect(readMarketState(dir).pluginsTab).toBeUndefined()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -578,6 +582,213 @@ describe('group CRUD (groups.ts)', () => {
     const state = { groups: { a: ['x', 'y'], b: ['x'] }, groupOrder: ['a', 'b'] }
     removeFromGroups(state, 'x')
     expect(state.groups).toEqual({ a: ['y'], b: [] })
+  })
+})
+
+/**
+ * Install time (#1142/#1121).
+ *
+ * The installed row has no time of its own: `node_modules/<pkg>` mtime is
+ * rewritten by pnpm on every install, and `.plugin-manager/logs/operation-*`
+ * is a log with a retention policy. So the market writes its own stamps, and
+ * these cases pin the three things that shape has to get right — a fresh
+ * install records both moments, an update moves only the update stamp, and a
+ * package the market never installed is never given an invented date.
+ */
+describe('install times (#1142)', () => {
+  it('records both stamps when the market installed a package', () => {
+    const dir = stateDir()
+    try {
+      recordInstalled(dir, ['dsh-loop'], new Date('2026-11-12T08:00:00Z'))
+      const raw = readRaw(dir)
+      expect(raw.installTimes).toEqual({ 'dsh-loop': { installedAt: '2026-11-12T08:00:00.000Z', updatedAt: '2026-11-12T08:00:00.000Z' } })
+      expect(readMarketState(dir).installTimes?.['dsh-loop']?.installedAt).toBe('2026-11-12T08:00:00.000Z')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('an update moves only the update stamp', () => {
+    const dir = stateDir()
+    try {
+      recordInstalled(dir, ['dsh-loop'], new Date('2026-11-01T08:00:00Z'))
+      recordUpdated(dir, ['dsh-loop'], new Date('2026-11-12T08:00:00Z'))
+      expect(readMarketState(dir).installTimes?.['dsh-loop']).toEqual({
+        installedAt: '2026-11-01T08:00:00.000Z',
+        updatedAt: '2026-11-12T08:00:00.000Z',
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('an update of a package this market never installed invents no install time', () => {
+    // Installed with `dsh plugin add`, then updated from the market: the
+    // update is a fact, the install date is not. Writing one here would make
+    // "sorted by install time" an ordering of the moment we first noticed.
+    const dir = stateDir()
+    try {
+      recordUpdated(dir, ['dsh-cli-installed'], new Date('2026-11-12T08:00:00Z'))
+      expect(readMarketState(dir).installTimes?.['dsh-cli-installed']).toEqual({ updatedAt: '2026-11-12T08:00:00.000Z' })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('forgets the stamps of a removed package', () => {
+    const dir = stateDir()
+    try {
+      recordInstalled(dir, ['dsh-loop'], new Date('2026-11-12T08:00:00Z'))
+      forgetInstalled(dir, 'dsh-loop')
+      expect(readMarketState(dir).installTimes).toBeUndefined()
+      expect(readRaw(dir).installTimes).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a partial write by another caller keeps the stamps', () => {
+    // Same trap as #435: every route that writes three fields it owns must
+    // not erase what it never mentioned.
+    const dir = stateDir()
+    try {
+      recordInstalled(dir, ['dsh-loop'], new Date('2026-11-12T08:00:00Z'))
+      writeMarketState(dir, { disabled: new Set(['dsh-loop']), groups: {}, groupOrder: [] })
+      expect(readMarketState(dir).installTimes?.['dsh-loop']?.installedAt).toBe('2026-11-12T08:00:00.000Z')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not trust a hand-edited map: junk keys and junk stamps are dropped', () => {
+    const dir = stateDir()
+    try {
+      writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({
+        disabled: [],
+        groups: {},
+        groupOrder: [],
+        installTimes: {
+          'dsh-loop': { installedAt: '2026-11-12T08:00:00Z', updatedAt: 'yesterday' },
+          '': { installedAt: '2026-11-12T08:00:00Z' },
+          'dsh-empty': {},
+          'dsh-broken': 'not an object',
+        },
+      }))
+      expect(readMarketState(dir).installTimes).toEqual({
+        'dsh-loop': { installedAt: '2026-11-12T08:00:00.000Z' },
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the most recently used entries when the map is over the cap', () => {
+    const dir = stateDir()
+    try {
+      const installTimes: Record<string, { installedAt: string; updatedAt: string }> = {}
+      for (let index = 0; index <= MAX_INSTALL_TIMES; index += 1) {
+        const at = new Date(Date.parse('2026-01-01T00:00:00Z') + index * 60_000).toISOString()
+        installTimes[`dsh-${String(index)}`] = { installedAt: at, updatedAt: at }
+      }
+      writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({ disabled: [], groups: {}, groupOrder: [], installTimes }))
+      const kept = readMarketState(dir).installTimes ?? {}
+      expect(Object.keys(kept)).toHaveLength(MAX_INSTALL_TIMES)
+      // The oldest install is the one nobody asks about.
+      expect('dsh-0' in kept).toBe(false)
+      expect(kept[`dsh-${String(MAX_INSTALL_TIMES)}`]).toBeDefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('install times survive a stale whole-state save (#1142)', () => {
+  it('a snapshot taken before an install does not put the old stamps back', () => {
+    // The routes keep one MarketState from boot and save it whole (#435).
+    // If it carries installTimes, that copy is older than every install since.
+    const dir = stateDir()
+    try {
+      recordInstalled(dir, ['dsh-old'], new Date('2026-11-01T08:00:00Z'))
+      const boot = readMarketState(dir)
+      recordInstalled(dir, ['dsh-new'], new Date('2026-11-12T08:00:00Z'))
+      writeMarketState(dir, boot)
+      const kept = readMarketState(dir).installTimes ?? {}
+      expect(kept['dsh-new']?.installedAt).toBe('2026-11-12T08:00:00.000Z')
+      expect(kept['dsh-old']?.installedAt).toBe('2026-11-01T08:00:00.000Z')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a stale snapshot does not bring back a package that was removed', () => {
+    const dir = stateDir()
+    try {
+      recordInstalled(dir, ['dsh-old'], new Date('2026-11-01T08:00:00Z'))
+      const boot = readMarketState(dir)
+      forgetInstalled(dir, 'dsh-old')
+      writeMarketState(dir, boot)
+      expect(readMarketState(dir).installTimes).toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('market state.json — the user\'s own catalogs', () => {
+  const url = 'https://plugins.example.com/plugins.json'
+  const file = '/opt/acme/plugins.json'
+
+  it('is absent until the user adds a catalog, so an untouched profile reads exactly as before', () => {
+    const dir = stateDir()
+    try {
+      writeMarketState(dir, { disabled: new Set(), groups: {}, groupOrder: [] })
+      expect(readMarketState(dir)).not.toHaveProperty('userCatalogs')
+      expect(readRaw(dir)).not.toHaveProperty('userCatalogs')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists catalogs as a URL or a file path each, and drops junk and duplicates on read', () => {
+    const dir = stateDir()
+    try {
+      writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({
+        userCatalogs: [
+          { url }, { url }, { file },
+          { file: 'relative.json' }, { url: 'javascript:alert(1)' }, { url, file }, 'text', null,
+        ],
+      }))
+      const read = readMarketState(dir).userCatalogs!
+      expect(read.map(entry => entry.url ?? entry.file)).toEqual([url, file])
+      expect(read[0]!.id).toMatch(/^user-[0-9a-f]{8}$/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('survives a partial write, and an explicit empty list removes the last one', () => {
+    const dir = stateDir()
+    try {
+      writeMarketState(dir, { disabled: new Set(), groups: {}, groupOrder: [], userCatalogs: [{ id: 'x', url }] })
+      writeMarketState(dir, { disabled: new Set(['a']), groups: {}, groupOrder: [] })
+      expect(readMarketState(dir).userCatalogs).toHaveLength(1)
+      writeMarketState(dir, { disabled: new Set(['a']), groups: {}, groupOrder: [], userCatalogs: [] })
+      expect(readMarketState(dir)).not.toHaveProperty('userCatalogs')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps at most eight', () => {
+    const dir = stateDir()
+    try {
+      writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({
+        userCatalogs: Array.from({ length: 12 }, (_, index) => ({ url: `https://c${String(index)}.example/p.json` })),
+      }))
+      expect(readMarketState(dir).userCatalogs).toHaveLength(8)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

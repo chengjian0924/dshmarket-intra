@@ -8,12 +8,52 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  entryForDep, installCommandFor, extractReadmeImageCandidates, extractReadmeImages, formatCount, groupSwitchState, installedForCatalog, isInstalled, isMarketItself, localizeBilingual, localizeBilingualList, looksTerminal, matchInstalledName, orderedCategories, pageItems, pluginCategories, pluginScreenshotCandidates, pluginsForFavorites, previewDimensionScore, rankThemeScreenshots, releaseNotesHttpsImage, resetGithubRouting, resetScreenshotsCache, safeScreenshots, sanitizeReleaseNotesBody, staleFavoriteUrls, themePlugins, visiblePlugins, humanOutput, failureText, catalogEntryForInstalled} from '../src/client/market-data.ts'
+  displayLatest, entryForDep, installCommandFor, extractReadmeImageCandidates, extractReadmeImages, formatCount, groupSwitchState, installedForCatalog, installedStateTag, isInstalled, isMarketItself, localizeBilingual, localizeBilingualList, looksTerminal, matchInstalledName, orderedCategories, pageItems, pluginCategories, pluginName, pluginScreenshotCandidates, pluginsForFavorites, previewDimensionScore, rankThemeScreenshots, releaseNotesHttpsImage, resetGithubRouting, resetScreenshotsCache, safeScreenshots, sanitizeReleaseNotesBody, staleFavoriteUrls, themePlugins, visiblePlugins, sourceLabel, sourceErrorText, loadedSources, isPublicImageHost, safeIcon, humanOutput, failureText, catalogEntryForInstalled, installedRowCompatibility, profileBlockedText, profileBlockStillHolds } from '../src/client/market-data.ts'
+import { imageAllowed, orgPolicy, setOrgPolicy } from '../src/client/org-policy.ts'
 import type { RegistryPlugin, ScreenshotCandidate, ScreenshotRejection } from '../src/client/market-data.ts'
 
 function plugin(partial: Partial<RegistryPlugin>): RegistryPlugin {
   return { name: 'x', owner: 'o', url: 'https://github.com/o/x', category: 'tool', ...partial }
 }
+
+describe('profileBlockedText (#1252)', () => {
+  const t = (key: string): string => ({
+    profileBlockedNote: 'wait for {0} {1} until {2}',
+    profileBlockedNoteUnknown: 'wait for {0} {1}, time unknown',
+  } as Record<string, string>)[key] ?? key
+
+  it('names the package, the version and the time', () => {
+    const text = profileBlockedText({ name: 'dsh-mobile-plugin', version: '0.5.71', readyAt: '2999-11-19T04:56:47.000Z' }, t)
+    expect(text).toMatch(/^wait for dsh-mobile-plugin 0\.5\.71 until \S/)
+    expect(text).not.toContain('{')
+  })
+
+  it('says the time is unknown instead of inventing one', () => {
+    expect(profileBlockedText({ name: 'a', version: '1.0.0', readyAt: null }, t)).toBe('wait for a 1.0.0, time unknown')
+    expect(profileBlockedText({ name: 'a', version: '1.0.0', readyAt: 'garbage' }, t)).toBe('wait for a 1.0.0, time unknown')
+  })
+
+  it('holds until the end, and for as long as the end is unknown', () => {
+    const now = Date.parse('2026-11-18T00:00:00Z')
+    expect(profileBlockStillHolds({ readyAt: '2026-11-18T01:00:00Z' }, now)).toBe(true)
+    expect(profileBlockStillHolds({ readyAt: '2026-11-17T23:00:00Z' }, now)).toBe(false)
+    expect(profileBlockStillHolds({ readyAt: null }, now)).toBe(true)
+    expect(profileBlockStillHolds(undefined, now)).toBe(false)
+  })
+})
+
+describe('catalog plugin titles (#1174)', () => {
+  it.each([
+    ['deepseek-time#dsh', null, 'deepseek-time'],
+    ['dsh-paperflight#packages/PLUGIN', null, 'dsh-paperflight'],
+    ['dsh-web#packages/dsh-web-all', null, 'dsh-web-all'],
+    ['workspace#plugin', '@author/tool', '@author/tool'],
+    ['workspace#plugins/', null, 'workspace'],
+    ['dsh', null, 'dsh'],
+  ])('formats %s with npm mapping %s as %s', (name, npm, title) => {
+    expect(pluginName(name, npm)).toBe(title)
+  })
+})
 
 describe('looksTerminal', () => {
   it('does not label a web plugin as terminal-only when the description says a CLI is not required', () => {
@@ -713,6 +753,23 @@ describe('group switch derivation (#60)', () => {
   })
 })
 
+describe('installed row tag vs availability (#1278)', () => {
+  it('reports the disable list for a package that is on disk', () => {
+    expect(installedStateTag(false, 'live')).toBe('on')
+    expect(installedStateTag(true, 'disabled')).toBe('off')
+    // No activation row yet (still resolving): the list is all there is.
+    expect(installedStateTag(false, undefined)).toBe('on')
+  })
+
+  it('claims nothing for a package that is not on disk', () => {
+    // The row must not read as a running plugin just because the name is
+    // absent from the disable list -- that is the whole bug.
+    expect(installedStateTag(false, 'missing')).toBeNull()
+    // Even when it is also in the list, the availability is the louder fact.
+    expect(installedStateTag(true, 'missing')).toBeNull()
+  })
+})
+
 describe('screenshots (#61)', () => {
   afterEach(() => {
     vi.restoreAllMocks()
@@ -987,7 +1044,17 @@ describe('formatCount', () => {
     expect(formatCount(1086)).toBe('1.1k')
     expect(formatCount(11862)).toBe('11.9k')
     expect(formatCount(20006)).toBe('20k')
-    expect(formatCount(999_999)).toBe('1000k')
+    expect(formatCount(999_949)).toBe('999.9k')
+  })
+
+  it('counts in millions once the thousands would round up to 1000k', () => {
+    // 3742.4k reads as noise, and 999,999 used to print as "1000k".
+    expect(formatCount(999_950)).toBe('1M')
+    expect(formatCount(999_999)).toBe('1M')
+    expect(formatCount(1_000_000)).toBe('1M')
+    expect(formatCount(1_250_000)).toBe('1.3M')
+    expect(formatCount(3_742_400)).toBe('3.7M')
+    expect(formatCount(12_000_000)).toBe('12M')
   })
 })
 
@@ -1095,21 +1162,33 @@ describe('local link:/file: matching stays cheap as the catalog grows (#589)', (
     }))
 
   it('makes a RE-render cheap, which is what typing in the search box costs', () => {
-    // Same property and the same sampling as the #262 test above: not a
-    // wall-clock budget, but "the catalog is scanned once, not once per
-    // render". Every keystroke re-renders the discover list.
-    const plugins = catalog(8000)
+    // Same property as #262, checked deterministically instead of via a wall-clock
+    // ratio: #1338's inverted index made the FIRST render 24x faster too (one
+    // scan of the catalog instead of installed × catalog), which shrunk the
+    // first/warm ratio into CI noise. Counting element reads proves both
+    // invariants without timing flakes: cold render scans the catalog once,
+    // and warm re-renders scan zero catalog elements.
+    const raw = catalog(8000)
+    let elementReads = 0
+    const plugins = new Proxy(raw, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) elementReads += 1
+        return Reflect.get(target, prop, receiver)
+      },
+    })
     const installed: Record<string, string> = {}
     for (let i = 0; i < 24; i++) installed[`pkg-${i}`] = `link:../pkg-${i}`
-    const render = (): number => {
-      const t0 = performance.now()
-      for (const p of plugins.slice(0, 48)) isInstalled(p, installed, {}, plugins, {})
-      return performance.now() - t0
-    }
-    const first = render()
-    let warm = Infinity
-    for (let i = 0; i < 5; i++) warm = Math.min(warm, render())
-    expect(first / Math.max(warm, 0.001)).toBeGreaterThan(10)
+    const cards = raw.slice(0, 48)
+    const render = (): boolean[] => cards.map(p => isInstalled(p, installed, {}, plugins, {}))
+
+    const firstMatches = render()
+    expect(firstMatches.slice(0, 24).every(Boolean)).toBe(true)
+    expect(firstMatches.slice(24).every(matched => !matched)).toBe(true)
+    expect(elementReads).toBe(raw.length)
+
+    elementReads = 0
+    for (let i = 0; i < 5; i++) expect(render()).toEqual(firstMatches)
+    expect(elementReads).toBe(0)
   })
 
   it('answers the post-install question, not the pre-install one (#485)', () => {
@@ -1228,5 +1307,267 @@ describe('installCommandFor (#872)', () => {
   it('handles the --profile=name spelling', () => {
     expect(installCommandFor('dsh plugin --profile=web add x', 'work').command)
       .toBe('dsh plugin --profile work add x')
+  })
+})
+
+describe('entryForDep answers a monorepo subpackage with its own row', () => {
+  // Registry order is the collection root first, then the subpackages — the
+  // order the Installed tab walks. A subpackage manifest states the parent
+  // repository plus a directory, so its identities carry the bare repo as
+  // well as repo#path:/sub; the bare half used to match the root row first,
+  // and the subpackage card then showed the root plugin's description.
+  const catalog = [
+    plugin({
+      name: 'dsh-subagent-control',
+      npm: 'dsh-subagent-control',
+      url: 'https://github.com/SpaceRelay/dsh-subagent-control',
+    }),
+    plugin({
+      name: 'dsh-subagent-control#human-wait',
+      npm: 'dsh-human-wait',
+      url: 'https://github.com/SpaceRelay/dsh-subagent-control/tree/main/human-wait',
+    }),
+    plugin({
+      name: 'dsh-subagent-control#team-limits',
+      npm: 'dsh-team-limits',
+      url: 'https://github.com/SpaceRelay/dsh-subagent-control/tree/main/team-limits',
+    }),
+  ]
+
+  it('picks the subpackage row, not the collection root', () => {
+    expect(entryForDep(catalog, 'dsh-human-wait', '0.2.1', [
+      'spacerelay/dsh-subagent-control',
+      'spacerelay/dsh-subagent-control#path:/human-wait',
+    ])?.npm).toBe('dsh-human-wait')
+    expect(entryForDep(catalog, 'dsh-team-limits', '1.3.6', [
+      'spacerelay/dsh-subagent-control',
+      'spacerelay/dsh-subagent-control#path:/team-limits',
+    ])?.npm).toBe('dsh-team-limits')
+  })
+
+  it('still answers the root package from the bare repo identity', () => {
+    expect(entryForDep(catalog, 'dsh-subagent-control', '1.0.6', [
+      'spacerelay/dsh-subagent-control',
+    ])?.npm).toBe('dsh-subagent-control')
+  })
+})
+
+describe('Discover badges for GitHub Release archives', () => {
+  const base = 'https://github.com/Owner/Repo/releases/'
+  const host = plugin({
+    name: 'WhaleMaid', url: 'https://github.com/Owner/Repo/tree/main/packages/host',
+    tarball: base + 'latest/download/dsh-whalemaid-full.tgz',
+  })
+  const sibling = plugin({
+    name: 'Other', url: 'https://github.com/Owner/Repo/tree/main/packages/other',
+    tarball: base + 'latest/download/other.tgz',
+  })
+  const name = 'dsh-whalemaid'
+  // The archive identifies only the repository. Neither the title nor the
+  // subdirectory identity alone matches the installed package.
+  const repos = { [name]: ['owner/repo'] }
+  const catalog = [sibling, host]
+
+  it.each([
+    base + 'latest/download/dsh-whalemaid-full.tgz',
+    base + 'download/v1.7.0/dsh-whalemaid-full.tgz',
+    base + 'download/v1.6.7/dsh-whalemaid-full-1.6.7.tgz',
+  ])('agrees with the Installed tab for %s', spec => {
+    const installed = { [name]: spec }
+    expect(catalogEntryForInstalled(catalog, name, spec, repos[name])).toBe(host)
+    expect(matchInstalledName(host, installed, repos, catalog)).toBe(name)
+    expect(isInstalled(sibling, installed, repos, catalog)).toBe(false)
+  })
+
+  it('requires a unique catalog owner, and reevaluates after a catalog refresh', () => {
+    const spec = base + 'latest/download/dsh-whalemaid-full.tgz'
+    const installed = { [name]: spec }
+    const copy = { ...sibling, tarball: spec }
+    const ambiguous = [host, copy]
+    expect(isInstalled(host, installed, repos, ambiguous)).toBe(false)
+    expect(isInstalled(copy, installed, repos, ambiguous)).toBe(false)
+    expect(isInstalled(host, installed, repos)).toBe(false)
+    expect(isInstalled(host, installed, repos, [host])).toBe(true)
+  })
+
+  it('does not transfer a cached match to a conflicting fork or another asset', () => {
+    const spec = base + 'latest/download/dsh-whalemaid-full.tgz'
+    const installed = { [name]: spec }
+    expect(isInstalled(host, installed, repos, catalog)).toBe(true)
+    expect(isInstalled(host, installed, { [name]: ['other/repo'] }, catalog)).toBe(false)
+    expect(isInstalled(host, { [name]: base + 'latest/download/other.tgz' }, repos, catalog)).toBe(false)
+    expect(isInstalled(host, { [name]: spec + '?v=1' }, repos, catalog)).toBe(false)
+  })
+})
+
+describe('catalogEntryForInstalled: Release archives match only the approved repo + asset', () => {
+  const entry = {
+    name: 'x', url: 'https://github.com/Owner/Repo',
+    tarball: 'https://github.com/Owner/Repo/releases/latest/download/x.tgz',
+  } as unknown as RegistryPlugin
+  const base = 'https://github.com/Owner/Repo/releases/'
+  it.each([
+    base + 'latest/download/x.tgz',
+    base + 'download/v1.2.3/x-1.2.3.tgz',
+    'https://github.com/owner/repo/releases/latest/download/x.tgz',
+  ])('matches %s even when the installed package name differs', spec => {
+    expect(catalogEntryForInstalled([entry], 'other-name', spec, [], [])).toBe(entry)
+  })
+  it.each([
+    'https://github.com/Owner/Repo2/releases/latest/download/x.tgz',
+    'https://github.com/Owner/Repo-fork/releases/latest/download/x.tgz',
+    'https://github.com/Other/Repo/releases/latest/download/x.tgz',
+    'https://github.com.evil.com/Owner/Repo/releases/latest/download/x.tgz',
+    'https://user@github.com/Owner/Repo/releases/latest/download/x.tgz',
+    'http://github.com/Owner/Repo/releases/latest/download/x.tgz',
+    base + 'latest/download/x.tgz?a=1',
+    base + 'latest/download/x.tgz#f',
+    base + 'latest/download/x.tgz/extra',
+    base + 'download/v1.2.3/y.tgz',
+    base + 'download/v1.2.3/x-1.2.4.tgz',
+    'https://github.com/Owner/Repo.git/releases/latest/download/x.tgz',
+  ])('does not match look-alike %s', spec => {
+    expect(catalogEntryForInstalled([entry], 'other-name', spec, [], [])).toBeUndefined()
+  })
+})
+
+describe('catalog sources on the client', () => {
+  const acme = { id: 'acme', label: { en: 'Acme', zh: 'Acme 内部' } }
+  const LIST = [
+    plugin({ name: 'pub', url: 'https://github.com/o/pub' }),
+    plugin({ name: 'priv', url: 'https://repo.acme/priv', source: acme }),
+    plugin({ name: 'mine', url: 'https://repo.mine/mine', source: { id: 'user-1', label: { en: 'Mine' } } }),
+  ]
+
+  it('narrows the discover list to one catalog, "public" meaning the entries with no source', () => {
+    const query = { category: 'all', query: '', lang: 'en', sort: 'x' }
+    expect(visiblePlugins(LIST, query).map(p => p.name)).toEqual(['pub', 'priv', 'mine'])
+    expect(visiblePlugins(LIST, { ...query, source: 'all' }).map(p => p.name)).toEqual(['pub', 'priv', 'mine'])
+    expect(visiblePlugins(LIST, { ...query, source: 'acme' }).map(p => p.name)).toEqual(['priv'])
+    expect(visiblePlugins(LIST, { ...query, source: 'public' }).map(p => p.name)).toEqual(['pub'])
+    expect(visiblePlugins(LIST, { ...query, source: 'nope' })).toEqual([])
+  })
+
+  it('names a source in the reader\'s language, then English, then anything', () => {
+    expect(sourceLabel(acme.label, 'zh')).toBe('Acme 内部')
+    expect(sourceLabel(acme.label, 'ja')).toBe('Acme')
+    expect(sourceLabel({ zh: '只有中文' }, 'en')).toBe('只有中文')
+    expect(sourceLabel(undefined, 'en')).toBe('')
+  })
+
+  it('words each failure code, filling in the detail', () => {
+    const t = (key: string): string => ({ srcErrAuth: 'refused ({0})', srcErrNetwork: 'no connection' } as Record<string, string>)[key] ?? key
+    expect(sourceErrorText({ code: 'auth', detail: '401' }, t)).toBe('refused (401)')
+    expect(sourceErrorText({ code: 'network', detail: 'x' }, t)).toBe('no connection')
+    expect(sourceErrorText({ code: 'file', detail: '' }, t)).toBe('srcErrFile')
+    expect(sourceErrorText(undefined, t)).toBe('no connection')
+  })
+
+  it('offers a filter only over catalogs that loaded', () => {
+    const base = { id: 'x', kind: 'user' as const, label: {}, where: '', count: 1, skipped: 0, locked: false }
+    expect(loadedSources(null)).toEqual([])
+    expect(loadedSources({})).toEqual([])
+    expect(loadedSources({ sources: [{ ...base, id: 'a', status: 'ok' }, { ...base, id: 'b', status: 'failed' }, { ...base, id: 'c', status: 'off' }] }).map(s => s.id)).toEqual(['a'])
+  })
+})
+
+describe('images under the organization\'s policy', () => {
+  afterEach(() => { setOrgPolicy(null) })
+
+  it('lets an entry from an added catalog show images from its own hosts, and nobody else', () => {
+    const own = ['https://img.acme.internal/a.png', 'https://github.com/o/r/raw/main/b.png', 'http://insecure.example/c.png', 'https://img.acme.internal/d.svg']
+    expect(safeScreenshots(own)).toEqual(['https://github.com/o/r/raw/main/b.png'])
+    expect(safeScreenshots(own, { anyHost: true })).toEqual(['https://img.acme.internal/a.png', 'https://github.com/o/r/raw/main/b.png'])
+    expect(safeIcon('https://img.acme.internal/i.png')).toBeNull()
+    expect(safeIcon('https://img.acme.internal/i.png', true)).toBe('https://img.acme.internal/i.png')
+  })
+
+  it('knows which hosts a public resizing service may be handed', () => {
+    expect(isPublicImageHost('https://raw.githubusercontent.com/o/r/HEAD/a.png')).toBe(true)
+    expect(isPublicImageHost('https://img.acme.internal/a.png')).toBe(false)
+    expect(isPublicImageHost('nonsense')).toBe(false)
+  })
+
+  it('shows no outside image at all once externalImages is off — public, private, and the icon', () => {
+    setOrgPolicy({ externalImages: false })
+    const reasons: string[] = []
+    const urls = ['https://raw.githubusercontent.com/o/r/HEAD/a.png', 'https://img.acme.internal/a.png', 'http://localhost/elsewhere.png']
+    expect(safeScreenshots(urls, { anyHost: true, onReject: rejection => { reasons.push(rejection.reason) } })).toEqual([])
+    expect(reasons).toEqual(['blocked by your organization', 'blocked by your organization', 'blocked by your organization'])
+    expect(safeIcon('https://raw.githubusercontent.com/o/r/HEAD/i.png', true)).toBeNull()
+  })
+
+  it('still shows an image from the page\'s own origin, which is no outside contact', () => {
+    vi.stubGlobal('location', new URL('http://127.0.0.1:3080/market'))
+    setOrgPolicy({ externalImages: false })
+    expect(safeScreenshots(['http://127.0.0.1:3080/assets/a.png', '/assets/b.png', 'http://127.0.0.1:9999/other.png'])).toEqual(['http://127.0.0.1:3080/assets/a.png', '/assets/b.png'])
+    expect(safeScreenshots(['/assets/c.svg'])).toEqual([])
+    vi.unstubAllGlobals()
+  })
+
+  it('asks GitHub for no README to find images in, when outside images are off', async () => {
+    const fetcher = vi.fn(async () => new Response('# readme\n![shot](shot.png)'))
+    vi.stubGlobal('fetch', fetcher)
+    try {
+      setOrgPolicy({ externalImages: false })
+      expect(await pluginScreenshotCandidates({ name: 'p', owner: 'o', url: 'https://github.com/o/p-offline-test', category: 'x' })).toEqual([])
+      expect(fetcher).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('treats an absent policy as no restriction', () => {
+    setOrgPolicy(undefined)
+    expect(orgPolicy()).toEqual({ externalImages: true, comments: true, sponsors: true, selfUpdate: true, submitUrl: null })
+    setOrgPolicy({ comments: false })
+    expect(orgPolicy()).toEqual({ externalImages: true, comments: false, sponsors: true, selfUpdate: true, submitUrl: null })
+    expect(imageAllowed('https://anywhere.example/a.png')).toBe(true)
+  })
+})
+
+describe('installedRowCompatibility (#1406)', () => {
+  const scanVerdict = {
+    status: 'incompatible' as const, basis: 'manifest' as const,
+    requirement: '>=0.2.0-rc.1 <0.3.0-0', declarations: [],
+  }
+  const diskVerdict = {
+    status: 'compatible' as const, basis: 'manifest' as const,
+    requirement: '>=0.2.0-rc.1 || >=0.3.0-0', declarations: [],
+  }
+
+  it('answers with the manifest on disk, not the catalog entry that lagged behind', () => {
+    // The reported shape: 1.9.114 is installed while the catalog still lists
+    // 1.9.112, so the scan judged the older range and the row went red on a
+    // release that declares itself compatible (#1406).
+    expect(installedRowCompatibility(
+      { 'cost-meter': diskVerdict }, 'cost-meter', 'cost-meter', { 'cost-meter': scanVerdict },
+    )).toBe(diskVerdict)
+  })
+
+  it('keeps the scan as the answer for a row with nothing on disk', () => {
+    expect(installedRowCompatibility({}, 'ghost', 'ghost', { ghost: scanVerdict })).toBe(scanVerdict)
+    expect(installedRowCompatibility(undefined, 'ghost', 'ghost', { ghost: scanVerdict })).toBe(scanVerdict)
+  })
+
+  it('draws nothing when neither source knows the package', () => {
+    expect(installedRowCompatibility({}, 'ghost', null, {})).toBeUndefined()
+    // A verdict for some other package is not this row's answer.
+    expect(installedRowCompatibility({ other: diskVerdict }, 'ghost', null, { other: scanVerdict })).toBeUndefined()
+  })
+})
+
+describe('displayLatest (#1449)', () => {
+  it('shortens commit SHAs even when they begin with a digit', () => {
+    expect(displayLatest('8e64111000a34cbf507aba881681e0a3acfaa02a')).toBe('8e64111')
+    expect(displayLatest('deadbeefcafe')).toBe('deadbee')
+    expect(displayLatest('0123456789ab')).toBe('0123456')
+  })
+
+  it('prefixes numeric semver versions with v and leaves pre-prefixed or named strings alone', () => {
+    expect(displayLatest('0.2.4')).toBe('v0.2.4')
+    expect(displayLatest('0.2.4-rc.1')).toBe('v0.2.4-rc.1')
+    expect(displayLatest('v1.2.3')).toBe('v1.2.3')
+    expect(displayLatest('main')).toBe('main')
   })
 })

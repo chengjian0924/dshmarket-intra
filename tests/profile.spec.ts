@@ -89,6 +89,8 @@ describe('readInstalled', () => {
       '@deepseek-ai/dsh-base': 'latest',
       '@deepseek-ai/dsh-web-app': 'latest',
       '@deepseek-ai/dsh-headless': 'latest',
+      '@deepseek-ai/dsh-acp-app': 'latest',
+      '@deepseek-ai/dsh-sdk-app': 'latest',
       // Community plugin published under the official scope (github source).
       '@deepseek-ai/dsh-security-audit': 'github:omdsh-dev/dsh-security-audit',
       dshmarket: '^1.2.3',
@@ -97,6 +99,31 @@ describe('readInstalled', () => {
       'dsh-loop': '^1.0.0',
       '@deepseek-ai/dsh-security-audit': 'github:omdsh-dev/dsh-security-audit',
       dshmarket: '^1.2.3',
+    })
+  })
+
+  it('hides only DSH Desktop built-ins with local specs and keeps catalog dsh-tauri-* plugins (#1761)', () => {
+    writeProfile({ dependencies: {
+      'dsh-loop': '^1.0.0',
+      'dsh-tauri': 'link:/app/resources/node_modules/dsh-tauri',
+      'dsh-tauri-archive': 'file:../resources/node_modules/dsh-tauri-archive',
+      // Same name from an ordinary registry spec is not a desktop built-in.
+      'dsh-tauri-ui': '^1.0.0',
+      // Real community plugins sharing the dsh-tauri-* prefix stay visible.
+      'dsh-tauri-monitor': '^1.0.0',
+      'dsh-tauri-turnrewind': 'github:tensor-x/dsh-tauri-turnrewind',
+      'dsh-taiwind': 'link:/app/resources/node_modules/dsh-taiwind',
+      'dsh-taurine': '^1.0.0',
+      'my-dsh-tauri-plugin': '^1.0.0',
+    } })
+    expect(readInstalled('web')).toEqual({
+      'dsh-loop': '^1.0.0',
+      'dsh-tauri-ui': '^1.0.0',
+      'dsh-tauri-monitor': '^1.0.0',
+      'dsh-tauri-turnrewind': 'github:tensor-x/dsh-tauri-turnrewind',
+      'dsh-taiwind': 'link:/app/resources/node_modules/dsh-taiwind',
+      'dsh-taurine': '^1.0.0',
+      'my-dsh-tauri-plugin': '^1.0.0',
     })
   })
 })
@@ -621,6 +648,49 @@ describe('readGitResolutionCommit', () => {
     // this package's commit, and answering with the first would compare one
     // sibling's identity against another's.
     expect(readGitResolutionCommit('web', remote)).toBeNull()
+  })
+
+  it('reads a monorepo subpackage from the archive resolution pnpm wrote (#1296)', () => {
+    // pnpm records a github.com install as the host's archive, never as a
+    // `type: git` entry: there is no `commit:` and no `repo:`, the commit is
+    // in the `tarball:` URL and the subpackage is the `path:` beside it. These
+    // two lines are pnpm 12.4.1's own output, copied from a real install of a
+    // monorepo's two subpackages at two different commits — the shape the
+    // reporter hit when only one of three siblings had been updated.
+    writeLock([
+      'lockfileVersion: 9',
+      `  resolution: {gitHosted: true, integrity: sha512-aaa, path: /packages/plug-a, tarball: https://codeload.github.com/me/mono/tar.gz/${A}}`,
+      `  resolution: {gitHosted: true, integrity: sha512-bbb, path: /packages/plug-b, tarball: https://codeload.github.com/me/mono/tar.gz/${B}}`,
+      '',
+    ].join('\n'))
+
+    const shortcut = 'github:me/mono'
+    // Each sibling answers with its OWN commit. Reading only the `type: git`
+    // shape returned null for all of them, so the caller fell through to
+    // `readLockCommits`, which keeps one slot per repository (#1296).
+    expect(readGitResolutionCommit('web', `${shortcut}#path:/packages/plug-a`)).toBe(A)
+    expect(readGitResolutionCommit('web', `${shortcut}#path:/packages/plug-b`)).toBe(B)
+    expect(readGitResolutionCommit('web', `${shortcut}#path:/packages/plug-c`)).toBeNull()
+    // An archive entry belongs to one subpackage by its `path:`: a spec that
+    // names no subpath is the repository root, not whichever sibling pnpm
+    // happened to list, and another repository is still another repository.
+    expect(readGitResolutionCommit('web', shortcut)).toBeNull()
+    expect(readGitResolutionCommit('web', 'github:me/other#path:/packages/plug-a')).toBeNull()
+  })
+
+  it('reads a subpackage of a GitLab monorepo archive the same way (#1296)', () => {
+    writeLock([
+      'lockfileVersion: 9',
+      `  resolution: {gitHosted: true, path: /packages/plug-a, tarball: https://gitlab.com/me/mono/-/archive/${A}/mono-${A}.tar.gz}`,
+      `  resolution: {gitHosted: true, path: /packages/plug-b, tarball: https://gitlab.com/me/mono/-/archive/${B}/mono-${B}.tar.gz}`,
+      '',
+    ].join('\n'))
+
+    expect(readGitResolutionCommit('web', 'gitlab:me/mono#path:/packages/plug-a')).toBe(A)
+    expect(readGitResolutionCommit('web', 'gitlab:me/mono#path:/packages/plug-b')).toBe(B)
+    // Host-qualified, as everywhere else: GitHub's same-named repository does
+    // not answer for this one.
+    expect(readGitResolutionCommit('web', 'github:me/mono#path:/packages/plug-a')).toBeNull()
   })
 })
 
@@ -1742,6 +1812,53 @@ describe('dropReleaseAgeExcludes (#1093)', () => {
   })
 })
 
+describe('dropReleaseAgeExcludes with keepVersion, the update side (#1093)', () => {
+  function workspace(contents: string): string {
+    const dir = writeProfile({ name: 'dsh-profile-web', dependencies: {} })
+    writeFileSync(join(dir, 'pnpm-workspace.yaml'), contents)
+    return dir
+  }
+
+  it('drops rows for older versions and keeps the one naming the installed version', () => {
+    const dir = workspace([
+      'minimumReleaseAgeExclude:',
+      '  - typescript@1.0.0',
+      '  - typescript@1.1.0',
+      '  - other@1.0.0',
+      '',
+    ].join('\n'))
+
+    expect(dropReleaseAgeExcludes('web', 'typescript', undefined, '1.1.0')).toEqual(['typescript@1.0.0'])
+    expect(readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')).toBe([
+      'minimumReleaseAgeExclude:',
+      '  - typescript@1.1.0',
+      '  - other@1.0.0',
+      '',
+    ].join('\n'))
+  })
+
+  it('keeps a union that lists the installed version whole, and a bare name too', () => {
+    const original = [
+      'minimumReleaseAgeExclude:',
+      '  - typescript@1.0.0 || 1.1.0',
+      '  - dshmarket',
+      '',
+    ].join('\n')
+    const dir = workspace(original)
+
+    expect(dropReleaseAgeExcludes('web', 'typescript', undefined, '1.1.0')).toEqual([])
+    expect(dropReleaseAgeExcludes('web', 'dshmarket', undefined, '1.1.0')).toEqual([])
+    expect(readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')).toBe(original)
+  })
+
+  it('drops the whole row when no version in it is the installed one', () => {
+    const dir = workspace(['packages:', '  - .', 'minimumReleaseAgeExclude:', '  - typescript@1.0.0 || 1.0.1', ''].join('\n'))
+
+    expect(dropReleaseAgeExcludes('web', 'typescript', undefined, '1.2.0')).toEqual(['typescript@1.0.0 || 1.0.1'])
+    expect(readFileSync(join(dir, 'pnpm-workspace.yaml'), 'utf8')).toBe(['packages:', '  - .', ''].join('\n'))
+  })
+})
+
 describe('mergeDuplicateReleaseAgeExcludes (#732)', () => {
   function workspace(contents: string): string {
     const dir = writeProfile({ name: 'dsh-profile-web', dependencies: {} })
@@ -2483,5 +2600,29 @@ describe('shippedInsertedRowIds (#1012)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('parsePatchRows groupGateIds (#1305)', () => {
+  it('names a group row gated by an expression, and nothing else', () => {
+    const text = [
+      '- insert:',
+      '    - id: m-bundle',
+      '      group: true',
+      '      disabled: !!js "false"',
+      '      config:',
+      '        - id: m',
+      '          name: dsh-m',
+      '    - id: m-leaf',
+      '      disabled: !!js "false"',
+      '    - id: m-plain-group',
+      '      group: true',
+      '      config:',
+      '        - id: m-child',
+      '',
+    ].join('\n')
+    const rows = parsePatchRows(text)
+    expect(rows.groupGateIds).toEqual(['m-bundle'])
+    expect(rows.expressionIds).toEqual(expect.arrayContaining(['m-bundle', 'm-leaf']))
   })
 })

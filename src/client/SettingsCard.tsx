@@ -33,14 +33,16 @@
  * from another product.
  */
 
-import { createElement as h, Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { createElement as h, Fragment, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactElement } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { IconChevronDownOutline14, IconLoadingOutline16 } from './icons.ts'
 import css from './Market.module.css'
-import { api, applyGithubRouting } from './market-data.ts'
-import type { MarketStatus } from './market-data.ts'
-import type { Translate } from './market-data.ts'
+import { api, applyGithubRouting, marketHeldVersionText, profileBlockedText, profileBlockedEndKnown } from './market-data.ts'
+import type { MarketLocaleStore, MarketStatus, Translate, UpdateStatus } from './market-data.ts'
+import { useUpdateNotifications, refreshUpdateNotifications } from './update-notifications.ts'
+import { CatalogsPanel, catalogsVisible, readCatalogs } from './CatalogsPanel.tsx'
+import type { CatalogsData } from './CatalogsPanel.tsx'
 import type { SidebarEntry } from './sidebar-entry.ts'
 import type { EntryKey, EntryVisibility } from './entry-visibility.ts'
 
@@ -49,6 +51,7 @@ const BROWSER_KEYS = ['dshm-webdav', 'dshm-gist-id'] as const
 
 export interface SettingsCardProps {
   t: Translate
+  locale?: MarketLocaleStore
   /**
    * Retire the market's own entry in the left settings menu.
    *
@@ -101,6 +104,8 @@ interface SelfStatus {
   offline: boolean
   /** Whether the profile package manager owns this market installation. */
   selfManaged: boolean
+  /** True when the desktop installer bundles the market as an optional bundle (#1439). */
+  selfHostBundled: boolean
   /**
    * Whether a remove request from this page could pass the market's own
    * fence (#903). False behind a reverse proxy or a remote host, where the
@@ -109,6 +114,12 @@ interface SelfStatus {
   selfUninstallReachable: boolean
   /** The effective build environment (composition + card-saved override). */
   buildEnv: Record<string, string>
+  /** The anonymous daily count; null on a server too old to have the switch. */
+  anonymousCount: boolean | null
+  /** The organization turned the count off: shown, not switchable. */
+  anonymousCountLocked: boolean
+  /** The GitHub route was fixed by the organization's policy. */
+  githubProxyByPolicy: boolean
 }
 
 /** The subset of api('/dsh-market/status') this card reads. */
@@ -129,26 +140,37 @@ interface StatusBody {
   npmRegistryCustom?: string | null
   npmRegistryManaged?: boolean
   selfManaged?: boolean
+  selfHostBundled?: boolean
   offline?: boolean
   buildEnv?: Record<string, string>
+  anonymousCount?: boolean
+  anonymousCountLocked?: boolean
+  githubProxyByPolicy?: boolean
 }
 
 /** What api('/dsh-market/updates') says about the market's own row. */
 interface SelfUpdate {
   updateAvailable: boolean
   latest: string | null
+  eligibleVersion: string | null
+  heldUpdate: NonNullable<UpdateStatus['heldUpdate']> | null
   /** The channel points at this version, and it is not newer: a switch. */
   channelSwitch: string | null
   /** The current build came from a local package and must switch to the online release. */
   restoreRequired: boolean
   /** A generation the desktop host installed (#497): a newer release is named here, never applied from here. */
   hostManaged: boolean
+  /** Another package in the profile is still inside the safety wait, so nothing can be updated yet (#1252). */
+  profileBlocked: { name: string; version: string; readyAt: string | null } | null
 }
 
 type Phase = 'idle' | 'confirming' | 'working' | 'removed' | 'updated' | 'failed'
 
 /** The market's own row as api('/dsh-market/updates') sends it. */
-interface RawUpdate { updateAvailable?: boolean; latest?: string; channelSwitch?: string; restoreRequired?: boolean; kind?: string }
+type RawUpdate = Pick<UpdateStatus, 'updateAvailable' | 'latest' | 'eligibleVersion' | 'heldUpdate' | 'restoreRequired' | 'kind'> & {
+  channelSwitch?: string
+  profileBlocked?: { name: string; version: string; readyAt: string | null }
+}
 
 const CHANNELS: Channel[] = ['stable', 'beta', 'dev']
 const asChannel = (value: unknown): Channel | null =>
@@ -200,9 +222,13 @@ function readStatus(body: StatusBody): SelfStatus {
     npmRegistryCustom: typeof body.npmRegistryCustom === 'string' ? body.npmRegistryCustom : null,
     npmRegistryManaged: body.npmRegistryManaged === true,
     selfManaged: body.selfManaged !== false,
+    selfHostBundled: body.selfHostBundled === true,
     offline: body.offline === true,
     selfUninstallReachable: body.selfUninstallReachable !== false,
     buildEnv: body.buildEnv ?? {},
+    anonymousCount: typeof body.anonymousCount === 'boolean' ? body.anonymousCount : null,
+    anonymousCountLocked: body.anonymousCountLocked === true,
+    githubProxyByPolicy: body.githubProxyByPolicy === true,
   }
 }
 
@@ -262,9 +288,12 @@ function readUpdate(own: RawUpdate): SelfUpdate {
   return {
     updateAvailable: own.updateAvailable === true,
     latest: own.latest ?? null,
+    eligibleVersion: own.eligibleVersion ?? null,
+    heldUpdate: own.heldUpdate ?? null,
     channelSwitch: own.channelSwitch ?? null,
     restoreRequired: own.restoreRequired === true,
     hostManaged: own.kind === 'generation',
+    profileBlocked: own.profileBlocked ?? null,
   }
 }
 
@@ -283,7 +312,11 @@ export function clearBrowserState(storage: Pick<Storage, 'removeItem'>): void {
   }
 }
 
-export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardProps): ReactElement | null {
+export function SettingsCard({ t, locale, onRemoved, sidebar, entries }: SettingsCardProps): ReactElement | null {
+  const activeLocale = useSyncExternalStore(
+    listener => locale?.subscribe(listener) ?? (() => {}),
+    () => locale?.getSnapshot().active ?? 'en',
+  )
   const [open, setOpen] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   // Several cards can be mounted at once (settings list, bundle page, the
@@ -320,7 +353,15 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
     return entries.subscribe(() => { bumpEntries(v => v + 1) })
   }, [entries])
   const [status, setStatus] = useState<SelfStatus | null>(null)
+  /** The plugin catalogs list; null until read, and for a server that predates it. */
+  const [catalogs, setCatalogs] = useState<CatalogsData | null>(null)
   const [update, setUpdate] = useState<SelfUpdate | null>(null)
+  const notificationSnapshot = useUpdateNotifications()
+  useEffect(() => {
+    if (!notificationSnapshot.loaded) return
+    const own = notificationSnapshot.updates.dshmarket ?? notificationSnapshot.updates['dsh-market']
+    setUpdate(own === undefined ? null : readUpdate(own))
+  }, [notificationSnapshot.updates, notificationSnapshot.loaded])
   const [phase, setPhase] = useState<Phase>('idle')
   const [restoreConfirming, setRestoreConfirming] = useState(false)
   const [purge, setPurge] = useState(false)
@@ -369,17 +410,24 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
           setStatus({
             version: null, restart: false, channel: 'stable', channels: ['stable', 'beta'],
             region: 'global', regions: REGIONS, regionAuto: false,
-            githubProxyCustom: null, githubProxyManaged: false,
+            githubProxyCustom: null, githubProxyManaged: false, selfManaged: true, selfHostBundled: false, selfUninstallReachable: true, buildEnv: {}, anonymousCount: null,
+            anonymousCountLocked: false, githubProxyByPolicy: false,
             npmRegistry: '', npmRegistryCustom: null, npmRegistryManaged: false,
-            selfManaged: true, offline: false, selfUninstallReachable: true, buildEnv: {},
+            offline: false,
           })
         }
       }
+      try {
+        const response = await fetch(api('/dsh-market/catalogs'), { cache: 'no-store' })
+        const data = readCatalogs(await response.json())
+        if (live) setCatalogs(data)
+      } catch { /* a server without the list simply has no catalogs section */ }
       try {
         const response = await fetch(api('/dsh-market/updates'), { cache: 'no-store' })
         const body = (await response.json()) as { updates?: Record<string, RawUpdate> }
         const own = body.updates?.['dshmarket'] ?? body.updates?.['dsh-market']
         if (live && own !== undefined) setUpdate(readUpdate(own))
+        void refreshUpdateNotifications()
       } catch { /* an update check that fails leaves the row without an offer */ }
     })()
     return () => { live = false }
@@ -404,6 +452,7 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
         const body = await post(api('/dsh-market/update'), {
           name: 'dshmarket',
           ...(update?.restoreRequired === true ? { restore: true } : {}),
+          ...(update?.eligibleVersion != null ? { eligibleVersion: update.eligibleVersion } : {}),
           ...(force ? { force: true } : {}),
         }) as {
           ok?: boolean; error?: string; stale?: boolean
@@ -419,7 +468,7 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
         setPhase('failed')
       }
     })()
-  }, [post, t, update?.restoreRequired])
+  }, [post, t, update?.eligibleVersion, update?.restoreRequired])
 
   const onRemove = useCallback(() => {
     setPhase('working')
@@ -440,6 +489,9 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
   }, [onRemoved, post, purge, t])
 
   const busy = phase === 'working'
+  const checkStale = notificationSnapshot.loaded && notificationSnapshot.stale
+  const checkFailed = checkStale && notificationSnapshot.error !== null
+  const pluginListChanged = checkStale && !checkFailed
   const version = status?.version ?? null
   // A prerelease says so in its own version string; nothing else has to be
   // consulted to know the running build is one.
@@ -451,6 +503,7 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
     const body = (await response.json()) as { updates?: Record<string, RawUpdate> }
     const own = body.updates?.['dshmarket'] ?? body.updates?.['dsh-market']
     setUpdate(own === undefined ? null : readUpdate(own))
+    void refreshUpdateNotifications()
   }, [])
 
   /**
@@ -504,6 +557,28 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
       }
     })()
   }, [post, t])
+
+  /** Turn the anonymous daily count on or off; shows what the server saved. */
+  const onCount = useCallback((next: boolean) => {
+    setError(null)
+    void (async () => {
+      try {
+        const body = await post(api('/dsh-market/telemetry'), { enabled: next }) as { ok?: boolean; error?: string; enabled?: boolean }
+        if (body.ok !== true) { setError(body.error ?? t('setSelfFailed')); return }
+        setStatus(current => (current === null ? current : { ...current, anonymousCount: body.enabled ?? next }))
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause))
+      }
+    })()
+  }, [post, t])
+
+  /** Re-read the catalogs list after one was added or removed. */
+  const reloadCatalogs = useCallback(async (): Promise<void> => {
+    try {
+      const response = await fetch(api('/dsh-market/catalogs'), { cache: 'no-store' })
+      setCatalogs(readCatalogs(await response.json()))
+    } catch { /* keep the list as it was */ }
+  }, [])
 
   /** Save or clear the single user-facing GitHub escape route. */
   const onGithubProxy = useCallback((proxy: string | null) => {
@@ -714,9 +789,12 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
       ),
     ))
   }
-  // The registry field lives here too, so the group is no longer conditional
-  // on the host offering entry doors: an intranet network needs to name its
-  // source whether or not it has a sidebar to hide.
+  const catalogsBlock = catalogsVisible(catalogs)
+    ? h(CatalogsPanel, { key: 'catalogs', data: catalogs, t, lang: activeLocale, reload: reloadCatalogs })
+    : null
+  // The npm-registry field lives here too, so the group is not conditional on
+  // the host offering entry doors or extra catalogs: an intranet network needs
+  // to name its source whether or not it has a sidebar to hide.
   const advanced = status !== null
     ? h('div', { className: css.setAdvanced },
         h('button', {
@@ -781,9 +859,16 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
                     ),
               ),
               entryRows.map((node, index) => h(Fragment, { key: index }, node)),
-            )
+              catalogsBlock)
           : null,
       )
+    : null
+
+  const offeredVersion = update?.eligibleVersion ?? update?.latest ?? null
+  const held = update?.heldUpdate
+  const heldVersionText = held != null && typeof held.latest === 'string' && held.latest !== ''
+    && (update?.updateAvailable !== true || held.latest !== offeredVersion)
+    ? marketHeldVersionText(held, activeLocale, t)
     : null
 
   // The end state REPLACES the controls rather than sitting beside them: the
@@ -810,11 +895,15 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
           // An older offer is not an update, and calling it one would have
           // the user click "更新" to go backwards. It IS what picking an
           // earlier channel asked for, so it is offered — under its own name.
-          (update?.updateAvailable === true || update?.hostManaged === true) && update.latest !== null
-            ? `${t('setSelfUpdateReady')} ${update.latest}`
+          (update?.updateAvailable === true || update?.hostManaged === true) && offeredVersion !== null
+            ? `${t('setSelfUpdateReady')} ${offeredVersion}`
             : update?.channelSwitch != null
               ? `${t('setChannelSwitch')} ${update.channelSwitch}`
-              : t('setSelfUpToDate'),
+              : checkFailed ? t('updateChecksFailed')
+                : pluginListChanged ? t('updateChecksChanged')
+                  : update?.profileBlocked != null && !profileBlockedEndKnown(update.profileBlocked) ? t('profileBlockedBesideUnknown')
+                    : update?.profileBlocked != null || heldVersionText !== null ? t('setSelfUpdateWaiting')
+                      : update === null ? t('updateChecksPending') : t('setSelfUpToDate'),
           phase === 'updated'
             ? t('setSelfUpdatedHint')
             : update?.channelSwitch != null
@@ -822,10 +911,13 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
               // Explains what the Update button does — only worth saying
               // when that button is actually on screen. Already up to date,
               // it read as an instruction for an action that wasn't there.
-              : update?.updateAvailable === true ? t('setSelfUpdateHint')
+              : update?.updateAvailable === true ? [t('setSelfUpdateHint'), heldVersionText].filter(Boolean).join(' · ')
                 // Named, not offered: the desktop host owns this install.
                 : update?.hostManaged === true && update.latest !== null ? t('setSelfHostManagedHint')
-                  : t('setSelfUpToDateHint'),
+                  : checkFailed ? t('updateChecksFailedHint')
+                    : pluginListChanged ? t('setSelfChangedHint')
+                      : update?.profileBlocked != null ? profileBlockedText(update.profileBlocked, t)
+                        : heldVersionText ?? t('setSelfUpToDateHint'),
           phase === 'updated'
             ? null
             : update?.updateAvailable === true
@@ -841,7 +933,7 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
               : update?.channelSwitch != null
                 ? h(Button, { variant: 'outline', size: 'sm', disabled: busy, onClick: () => onUpdate() }, t('setChannelSwitch'))
                 : null,
-        ) : null,
+        ) : status?.selfHostBundled === true ? row(t('setSelfBundled'), t('setSelfBundledHint'), null) : null,
         status?.selfManaged === true && restoreConfirming
           ? h('div', { className: css.setConfirm },
               h('div', { className: css.setHint }, t('restoreHint')),
@@ -898,9 +990,26 @@ export function SettingsCard({ t, onRemoved, sidebar, entries }: SettingsCardPro
               onClick: () => { onRegion(id) },
             }, t(REGION_LABEL[id]))),
           )),
+        status?.anonymousCount !== null && status?.anonymousCount !== undefined ? row(
+          t('setCount'),
+          status.anonymousCountLocked ? t('setCountLockedHint') : t('setCountHint'),
+          h('div', { className: css.setSeg },
+            ([true, false] as const).map(value => h('button', {
+              key: String(value),
+              type: 'button',
+              className: status.anonymousCount === value ? `${css.setSegBtn} ${css.setSegOn}` : css.setSegBtn,
+              disabled: busy || status.anonymousCountLocked,
+              'aria-pressed': status.anonymousCount === value,
+              onClick: () => { if (status.anonymousCount !== value) onCount(value) },
+            }, t(value ? 'setCountOn' : 'setCountOff'))),
+          )) : null,
+        // Intranet mode has no GitHub to accelerate toward: the row would offer
+        // a switch nothing can use, so it stays hidden there.
         status === null || status.offline === true ? null : row(
           t('setGithubProxy'),
-          status?.githubProxyManaged === true
+          status?.githubProxyByPolicy === true
+            ? t('setGithubProxyOrgHint')
+            : status?.githubProxyManaged === true
             ? t('setGithubProxyManagedHint')
             : status?.githubProxyCustom !== null && status?.githubProxyCustom !== undefined
               ? t('setGithubProxyCustomHint')

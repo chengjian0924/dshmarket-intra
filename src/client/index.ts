@@ -9,10 +9,11 @@ import { createElement as h } from 'react'
 import type { ReactNode } from 'react'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import { missingIcons } from './icons.ts'
-import { en, ja, zh } from './locales.ts'
+import { en, ja, ru, zh } from './locales.ts'
 import { InstallToast } from './InstallToast.tsx'
 import { MarketErrorBoundary } from './ErrorBoundary.tsx'
 import { MarketSection } from './MarketSection.tsx'
+import { SettingsNoticeFrame } from './SettingsNotice.tsx'
 import { marketElement } from './market-element.ts'
 import { createSectionGate } from './section-gate.ts'
 import { createEntryVisibility } from './entry-visibility.ts'
@@ -21,9 +22,17 @@ import { SettingsCard } from './SettingsCard.tsx'
 import { SourceRepoLink } from './SourceRepoLink.tsx'
 import { installSettingsNavIcon } from './settings-nav-icon.ts'
 import { createHostNavigation } from './host-navigation.ts'
+import { createHostPluginChanges, type HostPluginChanges } from './host-plugin-changes.ts'
+import { createHostDirectoryPicker, type RenderFactorySlot, type SlotsFactorySurface } from './host-directory-picker.ts'
+import { MARKET_INSTALL_ACTION, MarketActionCardBody, type ActionCardBodyProps, type ClientActionCardsRegistry } from './ActionCardBody.tsx'
+import { FindPluginOverlay, FindPluginRow, FindPluginRowBoundary } from './FindPluginCard.tsx'
+import { onFindPluginExecuted } from './find-plugin-overlay.ts'
 import { createSidebarEntry, SIDEBAR_PANEL_ID, SIDEBAR_PANEL_ORDER } from './sidebar-entry.ts'
 import type { SidebarEntry } from './sidebar-entry.ts'
 import { MarketLogo } from './MarketSection.tsx'
+import { AddMenuMarketItem } from './AddMenuMarketItem.tsx'
+import { updateNotifications } from './update-notifications.ts'
+import { installPluginsUpdateIndicator } from './PluginsUpdateIndicator.tsx'
 import css from './Market.module.css'
 import type { ThemeSnapshot, Translate } from './market-data.ts'
 
@@ -86,7 +95,7 @@ interface ThemeService {
 
 /** The subset of the locale service this plugin touches. */
 interface LocaleService {
-  register(namespace: string, dicts: { zh: Record<string, string>; en: Record<string, string>; ja?: Record<string, string> }): unknown
+  register(namespace: string, dicts: { zh: Record<string, string>; en: Record<string, string>; ja?: Record<string, string>; ru?: Record<string, string> }): unknown
   bind(namespace: string): Translate
   subscribe(callback: () => void): () => void
   getSnapshot(): { active: string }
@@ -166,8 +175,10 @@ export function apply(ctx: MarketClientContext): void {
  * of them. Not exported: the split is a guard, not a surface.
  */
 function mountMarket(ctx: MarketClientContext): void {
-  ctx.effect(() => ctx.locale.register(NS, { zh, en, ja }), 'dsh-market: dictionaries')
+  ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, ru }), 'dsh-market: dictionaries')
   const t = ctx.locale.bind(NS)
+  ctx.effect(() => updateNotifications.start(), 'dsh-market: update snapshots')
+  ctx.effect(() => installPluginsUpdateIndicator(ctx, t, ctx.locale), 'dsh-market: Plugins update indicator')
 
   // The section's nav glyph. Before dsh 0.2.2 the shell picked icons from its
   // own ids and a registration had nothing to pass, so the market claimed its
@@ -204,19 +215,41 @@ function mountMarket(ctx: MarketClientContext): void {
    * or after this package mounts. See host-navigation.ts.
    */
   const hostNavigation = createHostNavigation()
+  const hostPluginChanges = createHostPluginChanges()
+
+  // The `/find-plugin` command's row in the chat, drawn as plugin cards. The
+  // chat lets a plugin replace a command's row by name; where the slot is
+  // missing the row falls back to the command's own text.
+  ctx.slots.inject('conversation.chat.commandview', () => {
+    const off = ctx.slots.register({
+      name: 'conversation.chat.commandview',
+      key: 'find-plugin',
+      locale: NS,
+    }, ((props: { node: Parameters<typeof FindPluginRow>[0]['node'] }) => h(FindPluginRowBoundary, { fallback: props.node.outcome?.text ?? '' },
+      h(FindPluginRow, { node: props.node, t, navigation: hostNavigation }))) as unknown as () => unknown)
+    return off
+  })
   /**
    * The market's own panel, as an element — one builder for the settings
    * section this package registers and for `market.render()` (#602). Built
    * per call: the props are live (locale, theme, the host's preferred
    * subsection), and a cached element would freeze the first caller's.
    */
-  const buildMarketElement = (ownerProps: { preferredSubsectionId?: string; surface?: 'settings' | 'sidebar' | 'plugins' } = {}): unknown => marketElement({
+  const buildMarketElement = (ownerProps: {
+    preferredSubsectionId?: string
+    surface?: 'settings' | 'sidebar' | 'plugins'
+    renderFactorySlot?: RenderFactorySlot
+  } = {}): unknown => marketElement({
     t,
     locale: ctx.locale,
     theme: ctx.theme,
     themeStore: {
       subscribe: (cb: () => void) => ctx.on('theme/change', cb),
-      getSnapshot: () => ctx.theme.getTheme(),
+      // Some bridges expose only light/dark mode (#1448). A null snapshot
+      // keeps the Themes tab hidden unless the host can also apply a theme.
+      getSnapshot: () => typeof ctx.theme?.getTheme === 'function' && typeof ctx.theme.setTheme === 'function'
+        ? ctx.theme.getTheme()
+        : null,
     },
     crashText: {
       title: t('crashTitle'),
@@ -228,6 +261,8 @@ function mountMarket(ctx: MarketClientContext): void {
     preferredSubsectionId: ownerProps.preferredSubsectionId,
     sidebar,
     hostNavigation,
+    hostPluginChanges,
+    hostDirectoryPicker: createHostDirectoryPicker(ctx.slots as unknown as SlotsFactorySurface, ownerProps.renderFactorySlot),
     surface: ownerProps.surface ?? 'settings',
   })
 
@@ -239,7 +274,11 @@ function mountMarket(ctx: MarketClientContext): void {
       label: () => t('nav'),
       locale: NS,
       inject: () => ({ t }),
-    }, (ownerProps: { preferredSubsectionId?: string } = {}) => buildMarketElement({ ...ownerProps, surface: 'settings' }))
+    }, (ownerProps: { preferredSubsectionId?: string; renderFactorySlot?: RenderFactorySlot } = {}) => h(
+      SettingsNoticeFrame,
+      { t, entries, hostNavigation },
+      buildMarketElement({ ...ownerProps, surface: 'settings' }) as ReactNode,
+    ))
     // `slots.register` may not hand back a disposer on every host; the gate
     // needs one regardless, so the absence becomes a no-op rather than a
     // silently unretractable entry.
@@ -275,7 +314,10 @@ function mountMarket(ctx: MarketClientContext): void {
       label: () => t('nav'),
       locale: NS,
       inject: () => ({ t }),
-    }, () => buildMarketElement({ surface: 'plugins' }))
+    }, (ownerProps: { renderFactorySlot?: RenderFactorySlot } = {}) => buildMarketElement({
+      surface: 'plugins',
+      renderFactorySlot: ownerProps.renderFactorySlot,
+    }))
     return typeof off === 'function' ? off as () => void : () => {}
   })
 
@@ -311,7 +353,10 @@ function mountMarket(ctx: MarketClientContext): void {
       key: SIDEBAR_PANEL_ID,
       locale: NS,
       inject: () => ({ t }),
-    }, () => h('div', { className: css.panelHost }, buildMarketElement({ surface: 'sidebar' }) as ReactNode))
+    }, (ownerProps: { renderFactorySlot?: RenderFactorySlot } = {}) => h('div', { className: css.panelHost }, buildMarketElement({
+      surface: 'sidebar',
+      renderFactorySlot: ownerProps.renderFactorySlot,
+    }) as ReactNode))
     const offRow = ctx.slots.register({
       name: 'sidebar.panellist',
       id: SIDEBAR_PANEL_ID,
@@ -335,7 +380,7 @@ function mountMarket(ctx: MarketClientContext): void {
     hasOtherSeat: () => entries.settingsSupported() || entries.pluginsTabSupported(),
   })
   void sidebar.load()
-  ctx.slots.inject('sidebar.panellist', () => { sidebar?.markSupported() })
+  ctx.slots.inject('sidebar.panellist', () => { sidebar?.markSupported(); entries.reapply() })
   // The slot injections above either fire synchronously (the host declares the
   // slot) or never; this re-answers once the setup pass is over so a host with
   // no settings page shows the row without waiting for the server round trip.
@@ -350,9 +395,42 @@ function mountMarket(ctx: MarketClientContext): void {
   // below: naming the service in the module-level `inject` would keep the
   // whole plugin unmounted on every host without it, and this one is young.
   ;(ctx as unknown as {
-    inject(services: string[], callback: (scoped: { pluginNavigation: { openBundle(name: string): void } }) => void): void
+    inject(services: string[], callback: (scoped: { pluginNavigation: { openBundle(name: string): void; openList?(): void } }) => void): void
   }).inject(['pluginNavigation'], (scoped) => {
-    hostNavigation.attach({ openBundle: (name) => { scoped.pluginNavigation.openBundle(name) } })
+    // A compatibility bridge may run the callback even without the service.
+    if (typeof scoped.pluginNavigation?.openBundle !== 'function') return
+    hostNavigation.attach({
+      openBundle: (name) => { scoped.pluginNavigation.openBundle(name) },
+      ...(typeof scoped.pluginNavigation.openList === 'function'
+        ? { openList: () => { scoped.pluginNavigation.openList?.() } }
+        : {}),
+    })
+  })
+  // Read-only in-flight bundle activity from the host's Plugins page (dsh 0.2.3+).
+  ;(ctx as unknown as {
+    inject(services: string[], callback: (scoped: { pluginChanges: HostPluginChanges }) => void): void
+  }).inject(['pluginChanges'], (scoped) => {
+    if (typeof scoped.pluginChanges?.bundle === 'function') {
+      hostPluginChanges.attach(scoped.pluginChanges)
+    }
+  })
+  // Native Action Card renderer for `dsh_market_install_plugin` (dsh 0.2.2+ / 0.2.3-alpha).
+  ;(ctx as unknown as {
+    inject(services: string[], callback: (scoped: {
+      actionCards: ClientActionCardsRegistry
+      effect(cb: () => () => void, label?: string): void
+    }) => void): void
+  }).inject(['actionCards'], (scoped) => {
+    if (typeof scoped.actionCards?.register !== 'function') return
+    scoped.effect(() => scoped.actionCards.register({
+      action: MARKET_INSTALL_ACTION,
+      locale: NS,
+      Body: (props: ActionCardBodyProps) => h(MarketActionCardBody, {
+        ...props,
+        navigation: hostNavigation,
+        lang: ctx.locale.getSnapshot().active,
+      }),
+    }), 'dsh-market: action card body')
   })
   const retire = (): void => {
     entries.retire()
@@ -404,7 +482,7 @@ function mountMarket(ctx: MarketClientContext): void {
       key: NS,
       locale: NS,
       inject: () => ({ t }),
-    }, () => h(SettingsCard, { t, sidebar, entries, onRemoved: retire })))
+    }, () => h(SettingsCard, { t, locale: ctx.locale, sidebar, entries, onRemoved: retire })))
   })
 
   // The card's seat on 0.1.7+ (#677). The host moved a plugin's own
@@ -434,7 +512,7 @@ function mountMarket(ctx: MarketClientContext): void {
     // `summary` is this entry's one-liner in the list, which the market's own
     // description already carries; the card is the page.
     ? null
-    : h(SettingsCard, { t, sidebar, entries, onRemoved: retire })))
+    : h(SettingsCard, { t, locale: ctx.locale, sidebar, entries, onRemoved: retire })))
 
   // The seat on the 0.1.7 line (#722). That release renamed the client's
   // `settingsScope` service to `settings`, so the nested inject above stopped
@@ -469,7 +547,7 @@ function mountMarket(ctx: MarketClientContext): void {
     label: () => t('nav'),
     locale: NS,
     inject: () => ({ t }),
-  }, () => h(SettingsCard, { t, sidebar, entries, onRemoved: retire })))
+  }, () => h(SettingsCard, { t, locale: ctx.locale, sidebar, entries, onRemoved: retire })))
 
   // The Plugins page tab itself (#1015). Its registration now lives behind
   // `pluginsTabGate` above; this only tells the controller the slot exists,
@@ -479,6 +557,22 @@ function mountMarket(ctx: MarketClientContext): void {
     entries.markPluginsTab()
     sidebar?.refresh()
   })
+
+  // "Browse the Plugin Market" in the Plugins page's "Add plugin" menu: the
+  // host's own seat for extra ways to add a plugin (dsh 0.2.2+).
+  const addMenuCtx = ctx as unknown as {
+    slots: {
+      inject(name: string, register: () => unknown): void
+      register(options: Record<string, unknown>, render: (ownerProps: { onDismiss?: () => void }) => unknown): unknown
+    }
+  }
+  addMenuCtx.slots.inject('plugins.add.actions', () => addMenuCtx.slots.register({
+    name: 'plugins.add.actions',
+    id: 'dsh-market-browse',
+    order: -10,
+    locale: NS,
+    inject: () => ({ t }),
+  }, (ownerProps: { onDismiss?: () => void } = {}) => h(AddMenuMarketItem, { t, navigation: hostNavigation, ...(ownerProps.onDismiss === undefined ? {} : { onDismiss: ownerProps.onDismiss }) })))
 
   // "View source" on every bundle's detail page: the page states a package's
   // origin as an install spec, a version range nobody can open. No key, so it
@@ -507,4 +601,14 @@ function mountMarket(ctx: MarketClientContext): void {
     id: 'dsh-market-toast',
     label: () => 'dsh-market',
   }, Toast))
+  // A /find-plugin run on the home screen (a blank session) draws no chat
+  // row; show its result in a frame-wide overlay instead.
+  ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+    name: 'shell.overlay',
+    id: `${NS}.find-plugin`,
+    locale: NS,
+  }, (() => h(FindPluginOverlay, { t, navigation: hostNavigation })) as unknown as () => unknown))
+  ;(ctx as unknown as { on(name: string, listener: (...args: unknown[]) => void): unknown }).on('command/executed', (sessionId: unknown, name: unknown, result: unknown) => {
+    if (name === 'find-plugin' && typeof sessionId === 'string') onFindPluginExecuted(sessionId, result as { kind?: string; text?: string } | undefined)
+  })
 }

@@ -1003,6 +1003,65 @@ describe('a bundle whose own patch is empty (#813)', () => {
   })
 })
 
+/**
+ * #1144: a package installed as an ordinary dependency — no `dsh` field at
+ * all — that an Agent preset row loads per session. Preset trees never enter
+ * the host loader, so nothing on the loader side can show it, and the market
+ * read it as a dependency nothing uses.
+ */
+describe('a package an Agent preset loads (#1144)', () => {
+  const presetPatch = (plugin: string, presets = ['math-proof', 'swe-mode']): string => [
+    '- id: agent-preset',
+    '  config:',
+    '    presets:',
+    ...presets.flatMap(id => [
+      `      - id: ${id}`,
+      '        plugins:',
+      '          - id: computer-use',
+      `            name: '${plugin}'`,
+    ]),
+    '',
+  ].join('\n')
+
+  it('names the presets that load a dependency with no dsh field', () => {
+    // The reported shape: hooks-claude-code publishes no dsh metadata and is
+    // installed as a dependency of the profile, yet every session running one
+    // of these presets loads it.
+    const dir = profile([])
+    pkg('@deepseek-ai/dsh-hooks-claude-code', { name: '@deepseek-ai/dsh-hooks-claude-code', main: 'lib/index.js' }, { 'lib/index.js': '' })
+    writeFileSync(join(dir, 'cordis.patch.yml'), presetPatch('@deepseek-ai/dsh-hooks-claude-code'))
+
+    const result = verifyActivation('web', '@deepseek-ai/dsh-hooks-claude-code', new Set())
+
+    expect(result).toMatchObject({ state: 'inert', loadedByProfile: true, bundle: false, hot: false })
+    const text = result.reasons.join(' ')
+    expect(text).toContain('math-proof')
+    expect(text).toContain('swe-mode')
+    expect(text).not.toContain('plain dependency with no dsh metadata')
+  })
+
+
+  it('stays a plain dependency when no preset names it', () => {
+    const dir = profile([])
+    pkg('unused-dep', { name: 'unused-dep', main: 'lib/index.js' }, { 'lib/index.js': '' })
+    writeFileSync(join(dir, 'cordis.patch.yml'), presetPatch('some-other-plugin'))
+
+    const result = verifyActivation('web', 'unused-dep', new Set())
+    expect(result.state).toBe('inert')
+    expect(result.loadedByProfile).toBeUndefined()
+    expect(result.reasons.join(' ')).toContain('plain dependency with no dsh metadata')
+  })
+
+  it('does not read preset rows as evidence for a package the loader runs', () => {
+    // Evidence of where it comes from never overrules what is running.
+    const dir = profile([])
+    pkg('running-dep', { name: 'running-dep', main: 'lib/index.js' }, { 'lib/index.js': '' })
+    writeFileSync(join(dir, 'cordis.patch.yml'), presetPatch('running-dep'))
+
+    expect(verifyActivation('web', 'running-dep', new Set(['running-dep']))).toMatchObject({ state: 'live', hot: true })
+  })
+})
+
 describe('config namespaces a client asks for (#810)', () => {
   const clientManifest = { name: 'p', main: 'lib/index.js', exports: { './client': './lib/client.js' }, dsh: { client: { platform: 'web' } } }
   /** `readInstalled` reads the profile manifest, so the package has to be declared. */
@@ -1026,6 +1085,17 @@ describe('config namespaces a client asks for (#810)', () => {
       .toEqual(['dsh-comfyui-canvas'])
     expect(configFormNamespaces('let ns = \'a-b\'\nctx.configForms.get( ns )'))
       .toEqual(['a-b'])
+  })
+
+  it('ignores commented examples and assignments without hiding live lookups (#1464)', () => {
+    expect(configFormNamespaces('// ctx.configForms.get("session-guard")')).toEqual([])
+    expect(configFormNamespaces([
+      '/* ctx.configForms.get("example")',
+      '   const key = "stale" */',
+      'const key = "windows-parallel"; // key = "ignored"',
+      'const url = "https://example.test"; ctx.configForms.get(key)',
+      "const marker = '/*'; ctx.configForms.get('windows-parallel-skill')",
+    ].join('\n'))).toEqual(['windows-parallel', 'windows-parallel-skill'])
   })
 
   it('drops a name assigned twice rather than guessing which value is live', () => {
@@ -1158,5 +1228,23 @@ describe('restart reason names the actual patch shape (#1102)', () => {
     }, ['declared/plain.patch.yml'])
     expect(verify().state).toBe('restart')
     expect(reason()).not.toContain('config')
+  })
+
+  // #1382: the shape is named, but the key and the value were still wrong.
+  // `disabled: false` leaves the row ON, and an override row's `name` is a
+  // legal field of that row — neither should decide the sentence.
+  it('does not call an explicitly enabled row switched off', () => {
+    install({ 'cordis.patch.yml': "- insert:\n  - id: 'a'\n    name: 'b'\n- id: 'on'\n  disabled: false\n" })
+    expect(verify().state).toBe('restart')
+    expect(reason()).toContain('disabled')
+    expect(reason()).not.toContain('仍然是关的')
+  })
+
+  it('names the row a patch overrides instead of that row name field', () => {
+    install({
+      'cordis.patch.yml': "- id: 'skill-filesystem'\n  name: '@deepseek-ai/dsh-skill-filesystem'\n  disabled: false\n  config:\n    bundledSkillDir: /tmp/skills\n",
+    })
+    expect(verify().state).toBe('restart')
+    expect(reason()).not.toContain('(name)')
   })
 })

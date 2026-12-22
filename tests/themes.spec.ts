@@ -157,6 +157,50 @@ describe('installedThemeNames', () => {
     expect(await names()).toEqual([])
   })
 
+  it('classifies a scoped theme installed under its npm package name (#1433)', async () => {
+    // The catalog row's display name drops the scope; the profile dependency
+    // key is the npm package name. Keying the classifier on the display name
+    // alone made `/dsh-market/use-skin` answer `not an installed theme` for a
+    // theme that was installed and running.
+    registry.loadRegistry.mockResolvedValue({
+      updated: '2026-01-01',
+      count: 1,
+      categories: {},
+      plugins: [
+        {
+          name: 'dsh-theme-prts', owner: 'ash-qw', category: 'theme',
+          npm: '@ash-qw/dsh-theme-prts',
+          url: 'https://github.com/ash-qw/dsh-theme-prts',
+          description: { en: '', zh: '' }, install: '', added: '2026-01-01',
+        },
+      ],
+    })
+    installed({ '@ash-qw/dsh-theme-prts': '5.2.0', 'dsh-notify': '^1.0.0' })
+    expect(await names()).toEqual(['@ash-qw/dsh-theme-prts'])
+  })
+
+  it('keeps the npm name from vouching for a non-theme entry, and ignores an empty one', async () => {
+    registry.loadRegistry.mockResolvedValue({
+      updated: '2026-01-01',
+      count: 2,
+      categories: {},
+      plugins: [
+        {
+          name: 'dsh-notify', owner: 'someone', category: 'tools', npm: '@someone/dsh-notify',
+          url: 'https://github.com/someone/dsh-notify',
+          description: { en: '', zh: '' }, install: '', added: '2026-01-01',
+        },
+        {
+          name: 'dsh-deep-whale', owner: 'Small-tailqwq', category: 'theme', npm: '',
+          url: 'https://github.com/Small-tailqwq/dsh-deep-whale',
+          description: { en: '', zh: '' }, install: '', added: '2026-01-01',
+        },
+      ],
+    })
+    installed({ '@someone/dsh-notify': '^1.0.0', '@ash-qw/dsh-theme-prts': '5.2.0' })
+    expect(await names()).toEqual([])
+  })
+
   it('classifies nothing when the catalog cannot be read', async () => {
     registry.loadRegistry.mockRejectedValue(new Error('offline'))
     installed({ 'dsh-deep-whale': '^1.0.0' })
@@ -215,6 +259,21 @@ describe('setEntryDisabled', () => {
     expect(await manager.setEntryDisabled('dsh-pocket', true)).toBe(true)
     expect(updates).toEqual([true])
     expect(entry.fiber).toBeUndefined()
+  })
+
+  it('treats a disposed fiber object (uid=null, state=DISPOSED) as stopped without retrying (#1317)', async () => {
+    const updates: (boolean | null)[] = []
+    const entry: LoaderEntry = {
+      options: { id: 'dsh-pocket', name: 'dsh-pocket' },
+      fiber: { uid: 4, state: 2 },
+      update: async (next) => {
+        updates.push(next.disabled)
+        entry.fiber = next.disabled ? { uid: null, state: 4 } : { uid: 5, state: 2 }
+      },
+    }
+    const manager = createThemeManager(hostWith([entry]), 'web', new Set())
+    expect(await manager.setEntryDisabled('dsh-pocket', true, true)).toBe(true)
+    expect(updates).toEqual([true])
   })
 
   it('matches a subpath entry named after the package', async () => {

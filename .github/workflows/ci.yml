@@ -31,7 +31,7 @@ jobs:
           # blocks its own retirement — which is how this one first fired,
           # on the PR deleting the file it was written to protect.
           if git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -qx 'data/registry-snapshot.json'; then
-            echo "::error file=data/registry-snapshot.json::This repository does not carry a copy of the plugin catalog any more (#545). The market reads the live catalog, the site build downloads its own, and the merge gate validates the live one — so a file added here is read by nothing and goes stale immediately, while looking enough like the source of truth to mislead the next person. To list a plugin, add it to https://github.com/awesome-dsh-plugin/awesome-dsh-plugin."
+            echo "::error file=data/registry-snapshot.json::The market reads the published catalog and Site health validates it. A committed copy goes stale (#545). To list a plugin, add it to https://github.com/awesome-dsh-plugin/awesome-dsh-plugin."
             exit 1
           fi
           echo "no committed catalog copy"
@@ -87,12 +87,11 @@ jobs:
       # the validator flagged 1707 entries and turned every run red with
       # nothing wrong in this repository. Keep the recipe with `if: false` so
       # re-enabling after aligning the validator with upstream is one line.
-      - run: node scripts/validate-registry.mjs
+      - name: Validate the registry fixture
         if: false
+        run: node scripts/validate-registry.mjs
         env:
-          # Excuses only the listed (entry, code) pairs in the script.
-          # A new catalog error still fails the merge. Local drafts (no env) fail hard.
-          DSHM_REGISTRY_ADVISORY: '1'
+          DSHM_REGISTRY_FILE: tests/fixtures/registry-valid.json
       - run: node scripts/smoke-spawn.mjs
 
   # Real-pnpm matrix (9/10/11/12 via npx) pinning the failure signatures behind
@@ -189,13 +188,13 @@ jobs:
         # the profile's package.json). The market never runs it from inside a
         # running Desktop, so nothing here depends on the difference; the CLI
         # path this lane drives is the web profile's, unchanged.
-        dsh: ['0.1.0-rc.8', '0.1.2-alpha.2', '0.1.7-rc.2', '0.2.0-rc.2', '0.2.1-alpha.4', '0.2.1-rc.1', '0.2.1-rc.2']
+        dsh: ['0.1.0-rc.8', '0.1.2-alpha.2', '0.1.7-rc.2', '0.2.0-rc.2', '0.2.1-alpha.4', '0.2.1-rc.1', '0.2.1-rc.2', '0.2.2-rc.5', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4']
         exclude:
           # Host-API breakage is platform-independent, and Windows web-e2e is
           # the slowest job in the matrix (~8 min). Running the older and the
           # prerelease lines on Linux alone catches that class without doubling
           # the critical path. The line users actually get — npm's `latest`,
-          # now 0.2.0-rc.2, and the one nearly every Desktop report comes from —
+          # now 0.3.0-rc.4, and the one nearly every Desktop report comes from —
           # runs on both, because the install chain itself is where Windows
           # differs. 0.1.0-rc.8 keeps its Windows job as the oldest supported
           # floor.
@@ -204,11 +203,25 @@ jobs:
           - os: windows-latest
             dsh: '0.1.7-rc.2'
           - os: windows-latest
+            dsh: '0.2.0-rc.2'
+          - os: windows-latest
             dsh: '0.2.1-alpha.4'
           - os: windows-latest
             dsh: '0.2.1-rc.1'
           - os: windows-latest
             dsh: '0.2.1-rc.2'
+          - os: windows-latest
+            dsh: '0.2.2-rc.5'
+          - os: windows-latest
+            dsh: '0.2.3-alpha.4'
+          - os: windows-latest
+            dsh: '0.3.0-alpha.1'
+          - os: windows-latest
+            dsh: '0.3.0-rc.1'
+          - os: windows-latest
+            dsh: '0.3.0-rc.2'
+          - os: windows-latest
+            dsh: '0.3.0-rc.3'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
