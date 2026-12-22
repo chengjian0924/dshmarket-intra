@@ -70,14 +70,36 @@ export function baseVersion(scaffold: WebScaffold): string {
 }
 
 /**
+ * The version build `n` lands as: strictly above `base`, and something npm
+ * will take.
+ *
+ * The bump belongs in whichever segment carries the ordering. On a plain
+ * release that is the patch number. On a prerelease — the internal line is
+ * `1.88.8-intra.1` — a patch-only arithmetic reads `Number('8-intra')` as NaN
+ * and the tarball arrives as `dshmarket-1.88.NaN.tgz`, which pnpm rejects, so
+ * every self-reload case on a host that can swap fails identically; dropping
+ * the tag instead (`1.88.9`) would have made the landed build a different
+ * release channel from the one under test.
+ */
+export function nextVersion(base: string, n: number): string {
+  const matched = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(base)
+  if (matched === null) throw new Error(`unrecognised market version: ${base}`)
+  const major = matched[1]!, minor = matched[2]!, patch = matched[3]!, pre = matched[4]
+  if (pre === undefined) return `${major}.${minor}.${String(Number(patch) + n)}`
+  const tail = /(\d+)$/.exec(pre)
+  if (tail === null) return `${major}.${minor}.${patch}-${pre}.${String(n)}`
+  return `${major}.${minor}.${patch}-${pre.slice(0, tail.index)}${String(Number(tail[1]!) + n)}`
+}
+
+/**
  * @param n - 1 for the first build landed on this scaffold, then 2, 3 ...;
- * it becomes the patch version above the base build.
+ * it becomes the next version above the base build, in its own channel
+ * (see nextVersion).
  * @returns the version that landed.
  */
 export async function landBuild(scaffold: WebScaffold, n: number, options: BuildOptions = {}): Promise<string> {
   const base = baseVersion(scaffold)
-  const [major, minor, patch] = base.split('.').map(Number)
-  const version = `${String(major)}.${String(minor)}.${String(patch! + n)}`
+  const version = nextVersion(base, n)
   const work = join(scaffold.home, `build-${String(n)}`)
   mkdirSync(work)
   execSync(`tar xzf ${JSON.stringify(baseTarball(scaffold))} -C ${JSON.stringify(work)}`)
