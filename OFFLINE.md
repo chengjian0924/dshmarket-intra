@@ -82,6 +82,22 @@
 
 ## 一次性准备：在能上网的机器上打包
 
+市场自己那个包，两个来源，挑一个：
+
+**GitHub 出包（推荐）**：推一个 `v*` 标签，Actions 跑完 `npm run check` 和 `preflight`，再 `npm pack`，把 `.tgz` 挂到同名 Release 上，并附 SHA-256。你只要下载那一个文件，这台机器不用装依赖。
+
+```sh
+gh release download v1.88.8-intra.1 -R <你的仓库> -p '*.tgz'
+```
+
+想先看看构建过不过、又不想留标签，就用 workflow_dispatch 空跑一次（产物是 workflow artifact，不建 Release）：
+
+```sh
+gh workflow run package.yml -R <你的仓库> --ref main
+```
+
+**本地打包**：下面这套命令，产物一样，只是构建发生在你自己的机器上。
+
 ```sh
 # 先构建本仓库自己的市场包（不是 npm 上那个）
 npm pack                      # → dshmarket-<版本>.tgz
@@ -113,6 +129,22 @@ offline-bundle/
 - `dsh-plugin-updates`——发行说明数据包，`/changelog` 读它。缺了它，内网里"更新内容"永远是空的。
 
 `--registry` 是**下载**源（默认 npm 官源，可换 `https://registry.npmmirror.com`），`--target` 是**发布**目标（内网源）。两者是两台机器，别混。
+
+### 版本号怎么起
+
+本仓库是上游的分叉，版本号写成 `<上游版本>-intra.<序号>`，现在是 `1.88.8-intra.1`。这样它跟上游发到公共 npm 的 `dshmarket@1.88.8` 永远不会同名：内网源开着 uplink 时，`^1.88.0` 这种范围也不会装到上游那份。装的时候写全版本号，或者让内网源的 `latest` 指向它。
+
+改版本号的顺序是固定的，反过来会被 CI 拦下：
+
+```sh
+npm version 1.88.9-intra.1 --no-git-tag-version   # package.json 和 package-lock.json 一起改
+npm run build                                     # client/client.js 是入库的构建产物，CLIENT_VERSION 跟着走
+npm run check
+git commit -am "chore(release): 内网版本号 1.88.9-intra.1"
+git tag v1.88.9-intra.1 && git push <remote> main v1.88.9-intra.1
+```
+
+package.yml 会核对标签跟 package.json 里的版本号是否一致，对不上直接失败，错误信息就写着「改版本号请提交 package.json，不要只打 tag」。
 
 ---
 
