@@ -182,12 +182,25 @@ describe.skipIf(!dshAvailable())('web e2e: search clear controls and sticky head
     const search = page.locator('[class*="tabSearchRow"] input').first()
     const cards = page.locator('[class*="masonryCol"] > [class*="card"]')
     await expect.poll(() => cards.count()).toBeGreaterThan(1)
+    // Fork deviation from upstream, and it is the intranet's own rule: a card
+    // never links out to github.com in offline mode (src/client/market-data.ts
+    // `linksToGithub` — the repository host is unreachable from this network,
+    // so the click can only fail), and the e2e host runs the market in offline
+    // mode because `offline: true` ships in the bundle patch the tarball
+    // carries (cordis.patch.yml). Reading the link out of the card therefore
+    // cannot work here. The name is still the card's, and the URL is taken
+    // from the catalog the page itself loaded — the same `plugins[].url` the
+    // Discover tab resolves AI picks against (src/client/MarketTabs.tsx:582),
+    // so the stub pick still matches this card and nothing about what the test
+    // asserts changes.
     const picked = await cards.first().evaluate(card => {
       const name = card.querySelector('button[title]')?.getAttribute('title')
-      const url = card.querySelector('a[href^="https://github.com/"]')?.getAttribute('href')
-      if (name == null || url == null) throw new Error('fixture catalog card has no name or repository')
-      return { name, url }
+      if (name == null) throw new Error('fixture catalog card has no name')
+      return name
     })
+    const served = await (await s.api('/dsh-market/registry')).json() as { plugins?: Array<{ name?: string, url?: string }> }
+    const url = (served.plugins ?? []).find(plugin => plugin.name === picked)?.url
+    if (url == null) throw new Error(`fixture catalog serves no entry named ${picked}`)
 
     let calls = 0
     const route = '**/dsh-market/ai-search'
@@ -198,7 +211,7 @@ describe.skipIf(!dshAvailable())('web e2e: search clear controls and sticky head
       await request.fulfill({ json: { result: {
         intro: 'One match', request: 'memory', model: 'fixture', at: 42,
         picks: [{
-          ...picked,
+          name: picked, url,
           why: 'Fixture', description: 'Fixture', categories: ['memory'],
         }],
       } } })
