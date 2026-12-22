@@ -798,10 +798,10 @@ describe('npm registry persisted from the settings card', () => {
     try {
       writeMarketState(dir, {
         disabled: new Set(), groups: {}, groupOrder: [],
-        npmRegistry: 'http://159.1.50.180:8861/npm/',
+        npmRegistry: 'http://npm.intra.corp:8081/npm/',
       })
-      expect(readRaw(dir).npmRegistry).toBe('http://159.1.50.180:8861/npm')
-      expect(readMarketState(dir).npmRegistry).toBe('http://159.1.50.180:8861/npm')
+      expect(readRaw(dir).npmRegistry).toBe('http://npm.intra.corp:8081/npm')
+      expect(readMarketState(dir).npmRegistry).toBe('http://npm.intra.corp:8081/npm')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

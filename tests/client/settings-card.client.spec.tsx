@@ -1242,8 +1242,8 @@ describe('SettingsCard — npm registry field', () => {
   }
 
   it('echoes the registry actually in force, not a blank field', async () => {
-    await openRegistry({ npmRegistry: 'http://159.1.50.180:8861/npm' })
-    expect((field() as HTMLInputElement).value).toBe('http://159.1.50.180:8861/npm')
+    await openRegistry({ npmRegistry: 'http://npm.intra.corp:8081/npm' })
+    expect((field() as HTMLInputElement).value).toBe('http://npm.intra.corp:8081/npm')
     expect(screen.getByText(new RegExp(t('setNpmRegistryCurrent')))).toBeTruthy()
   })
 
@@ -1257,11 +1257,11 @@ describe('SettingsCard — npm registry field', () => {
 
   it('saves a custom address, normalizes the trailing slash, and confirms', async () => {
     await openRegistry()
-    fireEvent.change(field(), { target: { value: 'http://159.1.50.180:8861/npm/' } })
+    fireEvent.change(field(), { target: { value: 'http://npm.intra.corp:8081/npm/' } })
     fireEvent.click(screen.getByRole('button', { name: t('setNpmRegistrySave') }))
     await waitFor(() => {
       expect(calls.find(call => call.path.endsWith('/dsh-market/npm-registry'))?.body)
-        .toEqual({ registry: 'http://159.1.50.180:8861/npm' })
+        .toEqual({ registry: 'http://npm.intra.corp:8081/npm' })
     })
     expect(screen.getByText(t('setNpmRegistrySaved'))).toBeTruthy()
   })
@@ -1280,7 +1280,7 @@ describe('SettingsCard — npm registry field', () => {
   })
 
   it('sends null on reset and confirms the profile address is back', async () => {
-    await openRegistry({ npmRegistryCustom: 'http://159.1.50.180:8861/npm' })
+    await openRegistry({ npmRegistryCustom: 'http://npm.intra.corp:8081/npm' })
     fireEvent.click(screen.getByRole('button', { name: t('setNpmRegistryReset') }))
     await waitFor(() => {
       expect(calls.find(call => call.path.endsWith('/dsh-market/npm-registry'))?.body)

@@ -1777,14 +1777,14 @@ describe('/dsh-market/npm-registry', () => {
   const PATH = '/dsh-market/npm-registry'
 
   it('saves a normalized address and reports the effective one', async () => {
-    const res = await hit(routes, PATH, post(PATH, { registry: ' http://159.1.50.180:8861/npm/ ' }))
+    const res = await hit(routes, PATH, post(PATH, { registry: ' http://npm.intra.corp:8081/npm/ ' }))
     expect(res.status).toBe(200)
     expect(jsonBody(res)).toEqual({
       ok: true,
-      npmRegistry: 'http://159.1.50.180:8861/npm',
-      npmRegistryCustom: 'http://159.1.50.180:8861/npm',
+      npmRegistry: 'http://npm.intra.corp:8081/npm',
+      npmRegistryCustom: 'http://npm.intra.corp:8081/npm',
     })
-    expect(readMarketState(dir).npmRegistry).toBe('http://159.1.50.180:8861/npm')
+    expect(readMarketState(dir).npmRegistry).toBe('http://npm.intra.corp:8081/npm')
   })
 
   it('status echoes both the saved address and the effective one', async () => {
