@@ -189,18 +189,21 @@ describe.skipIf(!dshAvailable())('web e2e: search clear controls and sticky head
     // mode because `offline: true` ships in the bundle patch the tarball
     // carries (cordis.patch.yml). Reading the link out of the card therefore
     // cannot work here. The name is still the card's, and the URL is taken
-    // from the catalog the page itself loaded — the same `plugins[].url` the
-    // Discover tab resolves AI picks against (src/client/MarketTabs.tsx:582),
-    // so the stub pick still matches this card and nothing about what the test
-    // asserts changes.
+    // from the catalog the page itself loaded — `/dsh-market/registry` nests it
+    // under `registry` (src/routes.ts sendCatalog), and this is the same
+    // `registry.plugins[].url` the Discover tab resolves AI picks against
+    // (src/client/MarketTabs.tsx byUrl), so the stub pick still matches this
+    // card and nothing about what the test asserts changes.
     const picked = await cards.first().evaluate(card => {
       const name = card.querySelector('button[title]')?.getAttribute('title')
       if (name == null) throw new Error('fixture catalog card has no name')
       return name
     })
-    const served = await (await s.api('/dsh-market/registry')).json() as { plugins?: Array<{ name?: string, url?: string }> }
-    const url = (served.plugins ?? []).find(plugin => plugin.name === picked)?.url
-    if (url == null) throw new Error(`fixture catalog serves no entry named ${picked}`)
+    const served = await (await s.api('/dsh-market/registry')).json() as
+      { registry?: { plugins?: Array<{ name?: string, url?: string }> } }
+    const catalog = served.registry?.plugins ?? []
+    const url = catalog.find(plugin => plugin.name === picked)?.url
+    if (url == null) throw new Error(`fixture catalog serves no installable entry named ${picked} (of ${String(catalog.length)})`)
 
     let calls = 0
     const route = '**/dsh-market/ai-search'
