@@ -52,21 +52,34 @@ export const DEFAULT_NPM_REGISTRY = 'https://registry.npmjs.org'
 /**
  * The registry an intranet deployment serves plugins from, no trailing slash.
  *
- * This is the address the offline bundle's own registry listens on
- * (`Start-offline-registry.cmd` in the Windows bundle, `serve.mjs` in the
- * bundle's root). It is a DEFAULT, not a policy: it
- * only applies in intranet mode and only when nothing else named a registry,
- * and it is loopback, so a wrong guess costs one refused connection on this
- * machine rather than a request leaving the network.
+ * This is the intranet Verdaccio the fork's packages are imported into (the
+ * `:8861/npm/` source `npm-import/` describes). Naming a real address rather
+ * than the offline bundle's loopback snapshot server is what makes a market
+ * installed with no configuration of its own work on this network: the client's
+ * "add plugin" dialog writes no config, and the shipped `cordis.patch.yml`
+ * deliberately pins no registry — so for that install this constant IS the
+ * source it reads.
  *
- * Without it, `offline: true` alone would leave the market pointed at
+ * It is a DEFAULT, not a policy. It applies only in intranet mode and only when
+ * nothing else named a registry — an administrator's policy mirror, then
+ * `DSHM_NPM_MIRROR`, then the composition's `npmRegistry:` all win — so a
+ * deployment whose mirror stands elsewhere, or which runs the offline bundle's
+ * registry on `127.0.0.1:4873` (`Start-offline-registry.cmd`, `serve.mjs`),
+ * overrides it in the profile's own patch layer.
+ *
+ * Unlike the loopback address this replaced, a wrong guess is not one refused
+ * connection on this machine: it is a request off to a host that may answer
+ * slowly. That is the price of shipping a deployment's real address as
+ * everyone's default, and here it is paid on the one network that changed it.
+ *
+ * Without any default, `offline: true` alone would leave the market pointed at
  * registry.npmjs.org — blocked by the fence, so the market would boot with no
- * catalog and no way to install anything, while the machine running it hosts
- * a registry one configuration line away. The failure would be correct and
- * useless; naming the conventional address makes the switch alone enough for
- * the deployment this mode exists for.
+ * catalog and no way to install anything, while the network running it hosts a
+ * registry one configuration line away. The failure would be correct and
+ * useless; naming the address in use makes the switch alone enough for the
+ * deployment this mode exists for.
  */
-export const OFFLINE_DEFAULT_REGISTRY = 'http://127.0.0.1:4873'
+export const OFFLINE_DEFAULT_REGISTRY = 'http://132.1.96.62:8861/npm'
 /**
  * Default npm registry for the China download region, no trailing slash.
  *

@@ -9,9 +9,11 @@
 # and every request fails on a network that has none.
 #
 # An unnamed registry then resolves to OFFLINE_DEFAULT_REGISTRY
-# (http://127.0.0.1:4873, src/regions.ts), the address the snapshot server
-# listens on. A deployment that serves its mirror elsewhere overrides it in the
-# profile's own patch layer, which is applied after this one:
+# (http://132.1.96.62:8861/npm, src/regions.ts), the intranet Verdaccio this
+# fork's packages are imported into. A deployment that serves its mirror
+# elsewhere — including the offline bundle's own snapshot server on
+# 127.0.0.1:4873 — overrides it in the profile's own patch layer, which is
+# applied after this one:
 #
 #   - id: dsh-market
 #     config:

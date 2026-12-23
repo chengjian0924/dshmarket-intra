@@ -386,11 +386,11 @@ describe('a catalog read out of a registry', () => {
 })
 
 describe('intranet mode points the catalog at the registry', () => {
-  it('uses the offline bundle address when nothing named a registry', () => {
+  it('uses the intranet registry when nothing named a registry', () => {
     setOfflineMode(true)
     const routes = routesFor('global', {})
-    expect(routes.npmRegistry).toBe('http://127.0.0.1:4873')
-    expect(routes.catalog).toEqual([{ kind: 'registry', registry: 'http://127.0.0.1:4873', names: null }])
+    expect(routes.npmRegistry).toBe('http://132.1.96.62:8861/npm')
+    expect(routes.catalog).toEqual([{ kind: 'registry', registry: 'http://132.1.96.62:8861/npm', names: null }])
   })
 
   it('follows a registry the composition named', () => {
@@ -405,7 +405,7 @@ describe('intranet mode points the catalog at the registry', () => {
     setOfflineMode(true)
     setConfiguredPlugins(['dsh-context', '  ', 'dsh-ops'])
     expect(routesFor('global', {}).catalog).toEqual([
-      { kind: 'registry', registry: 'http://127.0.0.1:4873', names: ['dsh-context', 'dsh-ops'] },
+      { kind: 'registry', registry: 'http://132.1.96.62:8861/npm', names: ['dsh-context', 'dsh-ops'] },
     ])
   })
 

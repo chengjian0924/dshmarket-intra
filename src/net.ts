@@ -155,17 +155,17 @@ export async function marketFetch(
   const init = credential === null ? given : { ...given, headers: { ...given?.headers, authorization: credential } }
   // A service on this machine is not behind the machine's proxy.
   //
-  // The intranet deployment this market now supports serves its registry on
-  // loopback (the offline bundle's `127.0.0.1:4873`), and a workstation that
-  // has `HTTP_PROXY` set — which every Windows desktop with a corporate
-  // agent does — sent the market's own catalog request through the proxy and
-  // got back the proxy's 502 instead of the registry's answer. The retry
-  // below would have recovered it, one round trip later and with an error in
-  // the log that names a host nobody configured.
+  // The offline bundle serves its registry on loopback (`127.0.0.1:4873`), and
+  // a workstation that has `HTTP_PROXY` set — which every Windows desktop with
+  // a corporate agent does — sent the market's own catalog request through the
+  // proxy and got back the proxy's 502 instead of the registry's answer. The
+  // retry below would have recovered it, one round trip later and with an
+  // error in the log that names a host nobody configured.
   //
-  // Loopback only: an intranet registry at a real hostname may legitimately
-  // need the proxy that reaches the rest of the network, and guessing wrong
-  // there breaks a deployment that works.
+  // Loopback only: an intranet registry at a real address — which is what
+  // `OFFLINE_DEFAULT_REGISTRY` names now — is reached directly on its own
+  // network, and a registry behind a segment the proxy serves legitimately
+  // needs that proxy. Guessing either way breaks a deployment that works.
   if (isLoopbackUrl(url)) {
     directAgent ??= new Agent()
     return await undiciFetch(url, { ...init, dispatcher: directAgent }) as unknown as Response

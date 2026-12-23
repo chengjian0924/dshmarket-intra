@@ -28201,9 +28201,10 @@ window.__ModuleLoader__.load({ id: "dshmarket", factory: (require) => {
 		}
 		/** Familiar starting points in the address picker; the field stays editable. */
 		const REGISTRY_PRESETS = [
+			"http://132.1.96.62:8861/npm",
+			"http://127.0.0.1:4873",
 			"https://registry.npmjs.org",
-			"https://mirrors.cloud.tencent.com/npm",
-			"http://127.0.0.1:4873"
+			"https://mirrors.cloud.tencent.com/npm"
 		];
 		/** Render the effective build environment as one `KEY=value` line each. */
 		function buildEnvToText(env) {

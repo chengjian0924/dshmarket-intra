@@ -8,7 +8,7 @@
 - id: dsh-market
   name: dshmarket
   config:
-    offline: true                            # 内网模式；源默认 http://127.0.0.1:4873
+    offline: true                            # 内网模式；源默认 http://132.1.96.62:8861/npm
 ```
 
 指向别的内网源：
@@ -18,6 +18,8 @@
     offline: true
     npmRegistry: http://npm.intra.corp/      # 内网 npm 源（也可用 DSHM_NPM_MIRROR）
 ```
+
+默认地址是这个 fork 发布包的那个内网源。随离线包附带的只读快照服务器（`serve.mjs`，监听 `127.0.0.1:4873`）**不是**默认——用它就得照上面指名。
 
 就这样——**不用再写 `catalog`**。市场会把源里的包读成目录：发布进去的插件立刻出现，版本、描述、作者从包自己的 `package.json` 来，不需要第二份文件跟着维护。
 
@@ -181,7 +183,7 @@ install -D -m 0644 ../plugins.json /opt/dsh/market/plugins.json
 
 ```sh
 curl -s localhost:<dsh端口>/dsh-market/status | jq '{offline,catalog,region,pnpm}'
-# offline: true, catalog: ["http://127.0.0.1:4873 (as a plugin listing)"], region: "global", pnpm: true
+# offline: true, catalog: ["http://132.1.96.62:8861/npm (as a plugin listing)"], region: "global", pnpm: true
 ```
 
 `region` 停在 `global` 是正常的：内网模式下不再做区域探测（两个区域指向同一个内网源，探测没有意义），而且 `global` 是不套公共 GitHub 加速的那张路由表。
@@ -242,9 +244,11 @@ curl -s localhost:<dsh端口>/dsh-market/status | jq '{offline,catalog,region,pn
 
 **目录更新后页面没变化**——刷新页面即可（文件源每次请求都重读，没有缓存兜底，这是刻意的：过期目录会让今早刚发布的插件显示成"不存在"）。
 
-**我把插件发布到源里了，市场里看不到**——按顺序查四件事：① 源的 `/-/v1/search`、`/-/all`、`/-/ping` 是否至少答了一个（`curl http://127.0.0.1:4873/-/v1/search?text=`）；② 该包 `package.json` 里有没有 `dsh` 字段（`npm view <包名> dsh`）；③ 它是不是被同源的另一个插件写进了自己的 `dependencies`——是的话它被当成那个 bundle 的组成件折进去了，日志里会有一行 `catalog: folded <包名> (of <本体>)` 明说；④ 状态里的源地址是不是你以为的那个（`curl -s localhost:<dsh端口>/dsh-market/status | jq .catalog`）。四条都对还是看不到，就在配置里加 `plugins: [<包名>]` —— 显式名单会跳过这两道判据，直接按名字读。若源是那个只读快照服务器，先 `node add-plugin.mjs --list` 确认包真的写进了 `registry.json`（写入和当前市场读的是同一个目录）。
+**我把插件发布到源里了，市场里看不到**——按顺序查四件事：① 源的 `/-/v1/search`、`/-/all`、`/-/ping` 是否至少答了一个（`curl http://132.1.96.62:8861/npm/-/v1/search?text=`；本机快照源是 `http://127.0.0.1:4873/-/v1/search?text=`）；② 该包 `package.json` 里有没有 `dsh` 字段（`npm view <包名> dsh`）；③ 它是不是被同源的另一个插件写进了自己的 `dependencies`——是的话它被当成那个 bundle 的组成件折进去了，日志里会有一行 `catalog: folded <包名> (of <本体>)` 明说；④ 状态里的源地址是不是你以为的那个（`curl -s localhost:<dsh端口>/dsh-market/status | jq .catalog`）。四条都对还是看不到，就在配置里加 `plugins: [<包名>]` —— 显式名单会跳过这两道判据，直接按名字读。若源是那个只读快照服务器，先 `node add-plugin.mjs --list` 确认包真的写进了 `registry.json`（写入和当前市场读的是同一个目录）。
 
 **内网源就在本机，但安装/目录请求报连不上**——如果这台机器设了 `HTTP_PROXY`，检查代理是否会拦截 `127.0.0.1`。市场对 loopback 地址直接连（不走代理），pnpm 子进程也会把该地址写进 `npm_config_noproxy`；代理若是透明拦截型（返回 502 之类），需要把它对本机的转发关掉。
+
+**内网源不在本机**（默认的 `132.1.96.62:8861` 就不在这台机器上）——这个地址在同网段直连，不需要代理转发。市场只在**本机**地址上强制绕过代理，其余地址照环境里设的代理走；真要绕过，写 `NO_PROXY`（pnpm 那条是 `npm_config_noproxy`）。
 
 ---
 
