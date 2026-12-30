@@ -128,6 +128,15 @@ The address can also be picked or typed in **market → settings card → Advanc
 
 Run `node scripts/offline-bundle.mjs --out ./bundle --target http://npm.intra.corp/` on the connected side to get a `plugins.json` holding only installable entries, every tarball, and a generated `publish.sh`. Full steps, the feature matrix and troubleshooting: [OFFLINE.md](OFFLINE.md) (Chinese).
 
+## Guides & Data
+
+Plain-language guides, troubleshooting handbooks, and real-host data at [dshmarket.com](https://dshmarket.com/guides/):
+
+- [All DSH Plugin Guides](https://dshmarket.com/guides/) — install, update, rollback, backup, security, and publishing
+- [Real-Host Install Tests](https://dshmarket.com/tested/) — observed install results for top plugins on a clean DSH host
+- [DSH Plugin Ecosystem Report](https://dshmarket.com/report/) — catalog growth, categories, download concentration, and capability stats
+- [Troubleshooting Install & Startup Errors](https://dshmarket.com/guides/fix-dsh-plugin-errors/) · ["Installed, Not in Effect"](https://dshmarket.com/guides/plugin-states/) · [Why an Update Says "Waiting"](https://dshmarket.com/guides/release-age-wait/) · [Permission Labels](https://dshmarket.com/guides/permission-labels/) · [Desktop App vs `dsh web`](https://dshmarket.com/guides/desktop-vs-web/)
+
 ## Features
 
 <table>
@@ -292,6 +301,39 @@ Embedding `dsh-market` in a custom DSH app or deploying an internal enterprise p
 
 - Developer integration, zero-fork recipes & local development: [DEVELOPMENT.md](DEVELOPMENT.md)
 - Full `policy.json`, private npm, internal Git & offline bundle reference: [ENTERPRISE.md](ENTERPRISE.md)
+
+<details>
+<summary>Open a plugin in the market from another plugin (Market Jump Protocol)</summary>
+
+Other DSH plugins can jump directly to a plugin's install/detail dialog in any market plugin that implements this protocol — no dependency on `dsh-market` required:
+
+1. **URI link (works in Markdown, chat messages, and React UI):**
+   - **Recommended (generic, any market):** `dsh://market/install/<package-or-url>` (or `dsh://market/detail/<package-or-url>`)
+   - **Compatibility alias:** `dshmarket://go-install/<package-or-url>`
+   - `<package-or-url>` accepts an npm package name (e.g. `dsh-context`, `@scope/pkg` or URL-encoded `%40scope%2Fpkg`), a catalog plugin name, `owner/repo`, or a URL-encoded repository URL.
+
+   ```markdown
+   [Install dsh-context](dsh://market/install/dsh-context)
+   ```
+
+2. **Generic DOM event (any-market interop):**
+   ```ts
+   window.dispatchEvent(new CustomEvent('dsh:market:open', {
+     cancelable: true,
+     detail: { action: 'install', target: 'dsh-context' },
+   }))
+   ```
+   Any market plugin can listen on `window` for `dsh:market:open`, check `if (event.defaultPrevented) return`, and call `event.preventDefault()` to claim it so multiple markets never double-open.
+
+3. **Cordis client service (`dsh-market`):**
+   ```ts
+   ctx.inject(['market'], (scope) => {
+     void scope.market.openPlugin('dsh-context')
+     // or: scope.market.openPlugin({ action: 'detail', target: 'dsh-context' })
+   })
+   ```
+
+</details>
 
 <details>
 <summary>Theming the market panel (theme authors)</summary>

@@ -7,7 +7,7 @@ import {
   type ActivationInfo,
   api,
   type GistExportResult,
-  type HostCompatibilityMap,
+  type InstalledCompatibilityMap,
   type InstalledMap,
   type InstalledRepoHints,
   type InstalledRepoIdentities,
@@ -36,6 +36,7 @@ import { isSettled, type OperationRecord, pruneSettled, restoreSettled, serializ
 import type { RecoveryView } from './RecoveryPanel.tsx'
 import { exportMarketLog } from './self-check.ts'
 import { claimOpenPlugin, pendingOpenPlugin, subscribeOpenPlugin } from './open-request.ts'
+import { matchPluginTarget } from './market-jump.ts'
 import { readInstalledSort, readSortChoice, rememberInstalledSort, rememberSortChoice } from './sort-preference.ts'
 import {
   installedRepoHints,
@@ -72,7 +73,7 @@ let cachedLocalDescriptions: Record<string, string> = {}
  * it is cached with the installed list it belongs to — a remount that starts
  * from an empty map would flash every chip back to "reading".
  */
-let cachedInstalledCompatibility: HostCompatibilityMap = {}
+let cachedInstalledCompatibility: InstalledCompatibilityMap = {}
 let cachedRepoIdentities: InstalledRepoIdentities | null = null
 let cachedRepoHints: InstalledRepoHints | null = null
 interface UpdateCheckSnapshot {
@@ -292,10 +293,10 @@ const t = props.t
   const [installed, setInstalledState] = useState<InstalledMap>(cachedInstalled ?? {})
   const [localDescriptions, setLocalDescriptionsState] = useState<Record<string, string>>(() => cachedLocalDescriptions)
   const setLocalDescriptions = useCallback(cacheState(value => { cachedLocalDescriptions = value }, setLocalDescriptionsState), [])
-  const [installedCompatibility, setInstalledCompatibilityState] = useState<HostCompatibilityMap>(
+  const [installedCompatibility, setInstalledCompatibilityState] = useState<InstalledCompatibilityMap>(
     () => cachedInstalledCompatibility)
   const setInstalledCompatibility = useCallback(
-    cacheState((value: HostCompatibilityMap) => { cachedInstalledCompatibility = value }, setInstalledCompatibilityState),
+    cacheState((value: InstalledCompatibilityMap) => { cachedInstalledCompatibility = value }, setInstalledCompatibilityState),
     [],
   )
   const [repoIdentities, setRepoIdentitiesState] = useState<InstalledRepoIdentities>(cachedRepoIdentities ?? {})
@@ -350,12 +351,12 @@ const t = props.t
   const [confirming, setConfirming] = useState<RegistryPlugin | null>(null)
   const [openPluginUnavailable, setOpenPluginUnavailable] = useState(false)
   const openPluginUnavailableDone = useCallback(() => setOpenPluginUnavailable(false), [])
-  // The /find-plugin card names a specific catalog entry by repository URL.
+  // /find-plugin cards and external market jump requests name a catalog entry by URL, npm package, name, or owner/repo.
   const openRequest = useSyncExternalStore(subscribeOpenPlugin, pendingOpenPlugin, () => null)
   useEffect(() => {
     if (openRequest === null || data === null) return
     if (!claimOpenPlugin(openRequest)) return
-    const entry = data.plugins.find(plugin => plugin.url === openRequest)
+    const entry = matchPluginTarget(data.plugins, openRequest.target)
     setTab('discover')
     setOpenPluginUnavailable(entry === undefined)
     setConfirming(entry ?? null)
@@ -703,7 +704,7 @@ const t = props.t
   useEffect(() => { notifyUpdatePreferencesChanged() }, [ignoredUpdateNames])
   const [updatingName, setUpdatingName] = useState<string | null>(null)
   /** Update-notes dialog (#294): which row opened it, and what it resolved to. */
-  const [notesFor, setNotesFor] = useState<{ name: string; current: string | null; latest: string | null; target: string | null; repoUrl: string | null } | null>(null)
+  const [notesFor, setNotesFor] = useState<{ name: string; current: string | null; latest: string | null; target: string | null; displayTarget: string | null; repoUrl: string | null } | null>(null)
   const [updateNotes, setUpdateNotes] = useState<ResolvedNotes | null>(null)
   const [notesState, setNotesState] = useState<'loading' | 'ready' | 'fail'>('loading')
   const notesRequest = useRef<AbortController | null>(null)
@@ -1284,10 +1285,8 @@ const t = props.t
         // The chips on this list describe the versions this list shows, so
         // they arrive with it: the discovery scan can only answer for the
         // catalog's version, which lags the profile (#1406).
-        if (body.installedCompatibility !== null && typeof body.installedCompatibility === 'object'
-          && !Array.isArray(body.installedCompatibility)) {
-          setInstalledCompatibility(body.installedCompatibility as HostCompatibilityMap)
-        }
+        setInstalledCompatibility(body.installedCompatibility !== null && typeof body.installedCompatibility === 'object'
+          && !Array.isArray(body.installedCompatibility) ? body.installedCompatibility as InstalledCompatibilityMap : {})
         if (!listOnly && notification !== undefined) {
           cachedInstalledReady = true
           setInstalledReady(true)

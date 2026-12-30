@@ -200,6 +200,9 @@ export interface HostCompatibility {
 /** npm package name or GitHub catalog URL -> discovery-time host verdict. */
 export type HostCompatibilityMap = Record<string, HostCompatibility>
 
+/** Local manifest verdict and exact version read in the same snapshot. */
+export type InstalledCompatibilityMap = Record<string, HostCompatibility & { version?: string }>
+
 /**
  * The host requirement an installed row may show, and which version it
  * describes (#1406).
@@ -331,11 +334,15 @@ export interface UpdateStatus {
   /** `github` | `npm` | `linked` | `generation` — the last is a host-managed
       install (#497): `latest` names a newer release, never an offer. */
   kind?: string
-  /** What is installed and what the source of truth offers — versions for npm
-      packages, commit shas for github installs; the notes dialog (#294) shows
-      the range between them in whichever form reads best. */
+  /** What is installed and what the source of truth offers. For a github
+      install `current` is the installed commit and `latest` is the repository
+      package.json version when readable and comparable (#1512), else the
+      remote commit. */
   current?: string | null
   latest?: string | null
+  /** With a github version target (#1512), the remote commit that version was
+      read from. Update notes keep using this commit as their range boundary. */
+  latestCommit?: string
   /** A plain dependency, not a plugin (#793): a newer release may exist but is never offered. */
   notAPlugin?: boolean
   /** A newer build on a tag other than `latest` (#867): named so a pin ahead of
@@ -599,7 +606,7 @@ export interface InstalledPayload {
    * `node_modules`: a row with nothing on disk has no version to describe and
    * keeps asking the discovery scan.
    */
-  installedCompatibility?: HostCompatibilityMap
+  installedCompatibility?: InstalledCompatibilityMap
   /** Plugins the user switched off; persisted across restarts (#60). */
   disabled?: string[]
   /**
@@ -1060,6 +1067,27 @@ export function visiblePlugins(plugins: RegistryPlugin[], options: ListQuery): R
     || comparePlugins(a.plugin, b.plugin, options.sort)
     || a.index - b.index,
   ).map(row => row.plugin)
+}
+
+/**
+ * The category chips offered by Discover: with every source selected the
+ * catalog's full list stays as before; with one source selected, only
+ * categories that source actually has a (non-market) entry in remain.
+ * Uses the same source identity rule as visiblePlugins above.
+ */
+export function categoriesForSource(
+  plugins: readonly RegistryPlugin[],
+  categories: Registry['categories'],
+  source: string,
+): string[] {
+  const all = Object.keys(categories)
+  if (source === 'all') return all
+  const present = new Set<string>()
+  for (const plugin of plugins) {
+    if (isMarketItself(plugin) || (plugin.source?.id ?? 'public') !== source) continue
+    for (const id of pluginCategories(plugin)) present.add(id)
+  }
+  return all.filter(id => present.has(id))
 }
 
 /**

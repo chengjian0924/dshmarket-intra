@@ -93,6 +93,18 @@ export function nextVersion(base: string, n: number): string {
 }
 
 /**
+ * Derive a valid semver version strictly higher than `base` for test build `n`.
+ * Strips any prerelease suffix (e.g. `1.89.0-beta.2` → `1.89.1`) so `patch`
+ * never parses as `NaN` on beta branches.
+ */
+export function nextBuildVersion(base: string, n: number): string {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-[^+]+)?(?:\+.+)?$/u.exec(base.trim())
+  if (match === null) throw new Error(`unexpected package version: ${base}`)
+  const [, major, minor, patch] = match
+  return `${major}.${minor}.${String(Number(patch) + n)}`
+}
+
+/**
  * @param n - 1 for the first build landed on this scaffold, then 2, 3 ...;
  * it becomes the next version above the base build, in its own channel
  * (see nextVersion).
