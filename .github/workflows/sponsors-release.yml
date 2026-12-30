@@ -1,4 +1,4 @@
-name: Sponsors release
+name: Sponsors release (disabled)
 
 # Dynamic sponsors publishing pipeline (Spec v1.0 §4.3, §4.4, §5.5).
 #
@@ -16,13 +16,22 @@ name: Sponsors release
 #     main, and flows directly into `sign` -> `publish`.
 #   - `expiry-watch` runs daily and warns when an active canary is within 3 days
 #     of `canary.until`.
+#
+# DISABLED on the intranet fork (2026-12-30), same reasoning as build-site.yml
+# (a14c282). Both targets of this pipeline are things this fork does not have: it
+# publishes nothing to the public npm registry — the only remote is `private`, and
+# `dshmarket` ships as a tarball to be imported into the intranet registry
+# (OFFLINE.md) — and `build-site.yml`, which `publish` dispatches, is disabled
+# here too. The jobs also name the protected environments `sponsors-release` and
+# `sponsors-publish` plus a signing key this repository does not hold, so no run
+# of it can succeed here. And `push` fires on any change under `assets/partners/**`,
+# which an upstream sync touches routinely — leaving the triggers on would hang a
+# red, unactionable check on every sync merge.
+#
+# To re-enable (only if this fork ever mirrors the sponsor list publicly): restore
+# the `push` and `schedule` triggers below and drop the `false &&` prefixes on the
+# three job conditions.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'sponsors.json'
-      - 'sponsors.canary.json'
-      - 'assets/partners/**'
   workflow_dispatch:
     inputs:
       action:
@@ -32,8 +41,6 @@ on:
         options:
           - publish
           - abort
-  schedule:
-    - cron: '17 1 * * *'
 
 # Separate concurrency lanes so daily `expiry-watch` and emergency `abort` are
 # never queued behind a pending-approval routine publish.
@@ -51,7 +58,7 @@ permissions:
 
 jobs:
   expiry-watch:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: false && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -64,7 +71,7 @@ jobs:
         run: node scripts/sponsors-rollout.mjs check-expiry --warn-days 3
 
   abort:
-    if: github.event_name == 'workflow_dispatch' && inputs.action == 'abort' && github.ref == 'refs/heads/main'
+    if: false && github.event_name == 'workflow_dispatch' && inputs.action == 'abort' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: sponsors-release
     permissions:
@@ -98,7 +105,7 @@ jobs:
   sign:
     needs: [abort]
     if: |
-      !cancelled() && (
+      false && !cancelled() && (
         github.event_name == 'push' ||
         (github.event_name == 'workflow_dispatch' && inputs.action == 'publish') ||
         (github.event_name == 'workflow_dispatch' && inputs.action == 'abort' && needs.abort.result == 'success')
