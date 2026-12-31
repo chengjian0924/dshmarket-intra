@@ -117,9 +117,13 @@ git push private main
 # 6 main 的 CI 绿了才发版
 git tag v1.89.4-intra.1
 git push private v1.89.4-intra.1          # package.yml 出包 + 建 Release
+
+# 7 删掉这条分支，下一轮从 main 重新起一条
+git branch -d sync/upstream-1.89.4
+git push private --delete sync/upstream-1.89.4
 ```
 
-第 5 步用 `--ff-only` 是故意的：这期间 `main` 要是被推过新东西，纯快进会被直接拒绝，提醒你重新合一次、重新验一次——别改成真 merge 硬提上去。sync 分支留着还是删掉都行，它不承载版本；发版承载在 `main` 和标签上，Release 正文里那些 `blob/main/...` 链接因此总是对的。
+第 5 步用 `--ff-only` 是故意的：这期间 `main` 要是被推过新东西，纯快进会被直接拒绝，提醒你重新合一次、重新验一次——别改成真 merge 硬提上去。sync 分支不承载版本，发版承载在 `main` 和标签上，Release 正文里那些 `blob/main/...` 链接因此总是对的；所以第 7 步放心删——`git branch -d` 只肯删已经并进 `main` 的分支，真有漏下的提交它会直接拒。远端只留 `main` 一条线，下一轮不用在一堆过期分支里挑哪条是当前的。
 
 `main` 的完整流水线实测十几二十分钟（二十多个作业并行，上游一轮会把宿主版本泳道加到 15 条）。`ci.yml` 注释里那句「跑满约 475 分钟」是按 Windows 十倍折算的**计费分钟**，不是你要等的时间。纯文档提交被 `paths-ignore` 挡着，不触发。
 
