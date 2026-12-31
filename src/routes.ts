@@ -29,12 +29,13 @@ import { settingsNamespaceState } from './settings.ts'
 import {
   buildEnvFromUnknown, bundleDeclaredDependencyOwners, bundleLayerTargetOwners, cleanHotDir, clearBrokenPluginState, forgetInstalled, hotMount, hotMountFailure, hotUnmount, isLiveFiber, listHotMounts, listLiveHotMounts, marketStatePath, resetHotState,
   MAX_BLOCKED, MAX_BLOCKED_NAME, MAX_FAVORITES, MAX_NOTE, MAX_UPDATE_EXEMPT,
+  MAX_UPDATE_SKIPS, MAX_UPDATE_SKIP_DAYS,
   mountClientOnlyDeps, purgeMarketState, readMarketState, recordInstalled, recordUpdated, writeMarketState,
   type BrokenReason, type MarketState,
 } from './hot.ts'
 import { createGroup, deleteGroup, moveGroup, removeFromGroups, renameGroup, setGroupMembers } from './groups.ts'
 import { currentLauncherInstallAnchor, dshHostInfo, findDshInstallDir, hostBundledOptionalBundles } from './dsh-install.ts'
-import { catalogReleaseManifest, deriveHostCompatibility, DiscoveryManifestIndex, findCompatibleVersion, githubCompatibilityRevision, manifestFacts, type HostCompatibility } from './discovery-compatibility.ts'
+import { catalogReleaseManifest, deriveHostCompatibility, DiscoveryManifestIndex, findCompatibleVersion, githubCompatibilityRevision, listVersions, manifestFacts, type HostCompatibility } from './discovery-compatibility.ts'
 import { listHostVersions, previewInstalledAgainstHost } from './installed-host-preview.ts'
 import { configurePersistentLog, exportLogs, logEvent, readPersistentLog } from './log.ts'
 import { marketFetch } from './net.ts'
@@ -1237,6 +1238,10 @@ export function mountMarketRoutes(
     // Same list as blocked: a name written here must survive the next
     // writer that saves `marketState` whole (#435, #728).
     marketState.updateExempt = fresh.updateExempt
+    // Same list, same reason: a skip written this session has to survive the
+    // next full-state writer, and the notification monitor reads its
+    // preferences off this mirror rather than off disk.
+    marketState.updateSkips = fresh.updateSkips
     marketState.backgroundUpdateChecks = fresh.backgroundUpdateChecks
     marketState.backgroundUpdateIntervalHours = fresh.backgroundUpdateIntervalHours
     // Snapshot restore replaces the persisted choices, so its live scheduler
@@ -3894,7 +3899,7 @@ export function mountMarketRoutes(
   interface NotificationLocalState {
     installed: Record<string, string>
     inventory: UpdateNotificationInventory
-    preferences: Pick<UpdateNotificationSnapshot, 'updateExempt' | 'disabled' | 'blocked'>
+    preferences: Pick<UpdateNotificationSnapshot, 'updateExempt' | 'updateSkips' | 'disabled' | 'blocked'>
   }
   interface NotificationLocalCacheEntry extends NotificationLocalState {
     signature: string
@@ -4024,8 +4029,9 @@ export function mountMarketRoutes(
         if (entry !== null && savedBlocked.has(entry.npm || entry.name)) blocked.add(name)
       }
     }
-    const preferences: Pick<UpdateNotificationSnapshot, 'updateExempt' | 'disabled' | 'blocked'> = {
+    const preferences: Pick<UpdateNotificationSnapshot, 'updateExempt' | 'updateSkips' | 'disabled' | 'blocked'> = {
       updateExempt: state.updateExempt ?? [],
+      updateSkips: state.updateSkips ?? [],
       disabled: [...inactive],
       blocked: [...blocked],
     }
@@ -5561,11 +5567,17 @@ export function mountMarketRoutes(
           return
         }
         try {
-          const read = await readAdmittedJsonBody<{ npmName?: unknown; upgradeOnly?: unknown }>(request, response)
+          const read = await readAdmittedJsonBody<{ npmName?: unknown; upgradeOnly?: unknown; list?: unknown }>(request, response)
           if (!read.ok) return
           const body = read.value
           const npmName = typeof body.npmName === 'string' ? body.npmName : ''
           const upgradeOnly = body.upgradeOnly === true
+          // The install dialog's version dropdown asks for the whole installable
+          // history instead of one suggestion, and gets it from this route: the
+          // host version, organization pin and channel answers that decide the
+          // single suggestion decide the list too, so one plugin cannot end up
+          // with two contradicting compatibility verdicts.
+          const wantsList = body.list === true
           if (!NPM_NAME_RE.test(npmName)) {
             sendJson(response, 400, { error: 'invalid npm package name' })
             return
@@ -5597,26 +5609,81 @@ export function mountMarketRoutes(
             sendJson(response, 403, { error: '你的组织不允许安装这个插件 / your organization does not allow installing this plugin' })
             return
           }
-          const host = dshHostInfo()
-          if (host?.version == null) {
-            sendJson(response, 200, { compatibleVersion: null, reason: 'host-version-unknown' })
-            return
-          }
+          // The version list and the single suggestion are the same question
+          // asked twice, so they read the same inputs: an update stays bounded
+          // by what is installed, by the Desktop's stable-only rule (#991), and
+          // by an organization pin. A missing host version is the one case they
+          // part on: a suggestion only exists to name a release this host
+          // satisfies, which nothing can confirm — while a list can still be
+          // honest as long as the dialog says it could not filter, instead of
+          // answering "nothing is installable", which would be a guess.
           // An update searches only NEWER releases: the newest compatible one
           // must not be the version already installed, and offering a
           // downgrade as an "update" is how a user ends up with an older
           // plugin than they started with.
           const currentVersion = upgradeOnly ? readInstalledVersion(config.profile, npmName, activeProfileDir) : null
-          if (upgradeOnly && currentVersion === null) {
-            sendJson(response, 200, { compatibleVersion: null, reason: 'installed-version-unknown' })
-            return
-          }
           // The update route's own rule (#991): the Desktop moves a stable npm
           // install only to a stable release, so a prerelease found here would
           // be an enabled button that answers 409 (#1161).
           const stableOnly = upgradeOnly && config.desktopHost === true && !SELF_NAMES.has(npmName)
             && isStableReleaseVersion(currentVersion)
           const orgPin = pinnedVersion(npmName, policy) ?? null
+          const host = dshHostInfo()
+          if (wantsList) {
+            // Bound the payload, not the answer: the input box still accepts a
+            // typed exact version, so an older release below the cap stays
+            // installable — the dropdown just stops scrolling forever on a
+            // package with a thousand releases.
+            const listLimit = 200
+            const listing = await listVersions(
+              npmName,
+              host?.version ?? null,
+              corePackageNames(host?.directory ?? null),
+              routesFor(region).npmRegistry,
+              undefined,
+              { minimumVersionExclusive: currentVersion, stableOnly, exactVersion: orgPin },
+            )
+            if (listing === null) {
+              logEvent('warn', 'find-compatible', `${npmName}: version list unreadable from ${routesFor(region).npmRegistry}`)
+              sendJson(response, 200, { versions: [], reason: 'registry-unreachable', pinned: orgPin, truncated: false, limit: listLimit })
+              return
+            }
+            // Offered = what the install route will accept. refuseHostIncompatible
+            // refuses a definite `incompatible` and lets `unknown` through, so
+            // the same rule filters here: filtering to confirmed-compatible
+            // would hide the releases that install fine (most plugins declare
+            // nothing at all), listing incompatible ones would offer a version
+            // that can only answer 400.
+            const offered = listing.versions.filter(candidate => candidate.status !== 'incompatible')
+            const shown = offered.slice(0, listLimit)
+            logEvent('info', 'find-compatible',
+              `${npmName}: host=${host?.version ?? 'unknown'} → ${String(offered.length)} installable version(s)`
+              + ` of ${String(listing.versions.length)} release(s), listed ${String(shown.length)}`
+              + `${orgPin === null ? '' : `, pinned ${orgPin}`}`)
+            sendJson(response, 200, {
+              versions: shown.map((candidate, index) => ({
+                version: candidate.version,
+                published: candidate.published,
+                newest: index === 0,
+              })),
+              reason: offered.length === 0
+                ? 'no-versions'
+                : host?.version == null ? 'host-version-unknown' : null,
+              pinned: orgPin,
+              truncated: offered.length > shown.length,
+              limit: listLimit,
+              latest: listing.latest,
+            })
+            return
+          }
+          if (host?.version == null) {
+            sendJson(response, 200, { compatibleVersion: null, reason: 'host-version-unknown' })
+            return
+          }
+          if (upgradeOnly && currentVersion === null) {
+            sendJson(response, 200, { compatibleVersion: null, reason: 'installed-version-unknown' })
+            return
+          }
           const compatibleVersion = await findCompatibleVersion(
             npmName,
             host.version,
@@ -5848,6 +5915,7 @@ export function mountMarketRoutes(
           favorites: freshState.favorites ?? [],
           blocked: freshState.blocked ?? [],
           updateExempt: freshState.updateExempt ?? [],
+          updateSkips: freshState.updateSkips ?? [],
           patch: { disables: patch.disables, forced: patch.forced, inserts: patch.inserts },
           patchDisabled: patchFlags.disabled,
           unbundled,
@@ -6941,6 +7009,79 @@ export function mountMarketRoutes(
 
     registerRoute({
       kind: 'exact',
+      path: '/dsh-market/update-skip',
+      handler: async (request, response) => {
+        if (request.method !== 'POST') {
+          response.writeHead(405, { allow: 'POST' })
+          response.end()
+          return
+        }
+        if (!sameOrigin(request)) {
+          sendJson(response, 403, { error: 'untrusted origin' })
+          return
+        }
+        try {
+          await withMutationQueued(async () => {
+            const read = await readAdmittedJsonBody<{ name?: unknown; version?: unknown; days?: unknown; action?: unknown } | null>(request, response)
+            if (!read.ok) return
+            const body = read.value
+            const name = typeof body?.name === 'string' ? body.name.trim() : ''
+            const version = typeof body?.version === 'string' ? body.version.trim() : ''
+            if (name === '' || name.length > MAX_BLOCKED_NAME) {
+              sendJson(response, 400, { error: 'name is required / 需要 name' })
+              return
+            }
+            if (!isExactReleaseVersion(version)) {
+              sendJson(response, 400, {
+                error: `version 必须是完整版本号（如 1.2.3），静音是按版本生效的 / version must be an exact release such as 1.2.3 — a mute is per version`,
+              })
+              return
+            }
+            const clear = body?.action === 'clear'
+            // `days` absent is the permanent form: "not this build", which ends
+            // when a newer build appears. A number is "remind me later", clamped
+            // so one click cannot park a reminder past the horizon anyone would
+            // remember asking for.
+            let until: number | null = null
+            if (!clear && body?.days !== undefined && body.days !== null) {
+              const days = typeof body.days === 'number' && Number.isFinite(body.days) ? body.days : NaN
+              if (!Number.isFinite(days) || days <= 0) {
+                sendJson(response, 400, {
+                  error: 'days 需要是大于 0 的天数，或省略表示一直不再提醒 / days must be a positive number of days, or omitted for good',
+                })
+                return
+              }
+              until = Date.now() + Math.min(days, MAX_UPDATE_SKIP_DAYS) * 86_400_000
+            }
+            const state = readMarketState(activeProfileDir)
+            const updateSkips = [...(state.updateSkips ?? [])]
+            const index = updateSkips.findIndex(skip => skip.name === name && skip.version === version)
+            if (clear) {
+              if (index !== -1) updateSkips.splice(index, 1)
+            } else if (index !== -1) {
+              updateSkips[index] = { name, version, until }
+            } else {
+              if (updateSkips.length >= MAX_UPDATE_SKIPS) {
+                sendJson(response, 400, {
+                  error: `跳过的版本已达上限（${String(MAX_UPDATE_SKIPS)}）；请先在「已安装」里恢复提醒 / skipped-version list limit reached (${String(MAX_UPDATE_SKIPS)}); un-skip a version from the installed list first`,
+                })
+                return
+              }
+              updateSkips.push({ name, version, until })
+            }
+            const fresh = readMarketState(activeProfileDir)
+            writeMarketState(activeProfileDir, { ...fresh, updateSkips })
+            refreshMarketState()
+            sendJson(response, 200, { ok: true, updateSkips, until })
+          })
+        } catch (error) {
+          sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    }),
+
+    registerRoute({
+      kind: 'exact',
       path: '/dsh-market/dismiss-broken',
       handler: async (request, response) => {
         if (request.method !== 'POST') {
@@ -7738,6 +7879,13 @@ export function mountMarketRoutes(
                 marketExempt.splice(exemptAt, 1)
                 if (!marketExempt.includes(targetName)) marketExempt.push(targetName)
               }
+              // A mute names a package, not a slot in a profile, so a rename
+              // would leave it pointing at nothing while the plugin keeps
+              // reminding under its new name. Carry it over like the two lists
+              // above; the version it names is unchanged by the rename.
+              for (const skip of marketState.updateSkips ?? []) {
+                if (skip.name === name) skip.name = targetName
+              }
             }
 
             let stateWarning: string | null = null
@@ -7809,6 +7957,7 @@ export function mountMarketRoutes(
             force?: unknown
             restore?: unknown
             compatVersion?: unknown
+            allowDowngrade?: unknown
             eligibleVersion?: unknown
             confirmAgentsRunning?: unknown
             busyPolicy?: unknown
@@ -7838,6 +7987,16 @@ export function mountMarketRoutes(
             const compatVersion = isExactReleaseVersion(body.compatVersion)
               ? body.compatVersion
               : null
+            // #64 keeps every update from walking a profile backwards, and that is
+            // right for a target the market resolved: nobody asked for an older
+            // build. The "换版本" entry is the opposite request — the user picked a
+            // release the dialog showed as OLDER than the installed one and said so
+            // in plain words. Only that entry sends this flag, and only together
+            // with an explicit `compatVersion`, so a bare retry, an old client, or
+            // the compatibility dialog's own "install this compatible release"
+            // answer cannot reach it. Without the flag every refusal below stands
+            // exactly as it was.
+            const allowDowngrade = body.allowDowngrade === true && compatVersion !== null
             const restore = body.restore === true
             if (body.eligibleVersion !== undefined && !isStableReleaseVersion(body.eligibleVersion)) {
               sendJson(response, 400, { error: 'Invalid eligibleVersion' })
@@ -8060,6 +8219,8 @@ export function mountMarketRoutes(
             /** The target could not be pinned because registry lookups failed (#1047). */
             let versionUnverified = false
             let enforceMatureReleaseAge = false
+            /** Set once an explicitly confirmed move to an older release is accepted. */
+            let downgraded = false
             // Resolve the registry pin BEFORE building the add target (#496).
             // Desktop's install boundary otherwise fetches `latest` again to
             // rewrite `@latest` into `name@x.y.z`; when the two views drift,
@@ -8102,6 +8263,19 @@ export function mountMarketRoutes(
                   })
                   return
                 }
+                // Below the pin, a deliberate switch says so instead of pretending
+                // the target went stale: a `staleTarget` reply makes the page
+                // refresh and offer the very same choice again, which is a loop the
+                // user can see but cannot leave. The pin is the organization's
+                // answer to "which version runs", so it holds in both directions
+                // here, and the sentence names who to ask.
+                if (allowDowngrade) {
+                  logEvent('warn', 'update-rejected', `${name}@${compatVersion}: below organization pin ${orgPin}`)
+                  sendJson(response, 403, {
+                    error: `换不了这个版本：你的组织把 ${name} 固定在 ${orgPin}，更低或更高的版本都不在这个 profile 的允许范围内；插件仍是 ${installedVersion ?? orgPin}。 / This version cannot be switched to: your organization pins ${name} to ${orgPin}, and the profile accepts neither lower nor higher; the plugin stays as it is.`,
+                  })
+                  return
+                }
                 invalidateUpdates()
                 sendJson(response, 409, { staleTarget: true, error: '组织指定的版本已变化，请刷新市场。插件没有改动。 / The organization has pinned a different version. Refresh the market; nothing was changed.' })
                 return
@@ -8128,13 +8302,25 @@ export function mountMarketRoutes(
                   return
                 }
                 if (direction !== null && direction < 0) {
-                  sendJson(response, 400, {
-                    error: `无法用这个版本更新：它为当前 DSH 兼容，但 ${compatVersion} 比已装的 ${installedVersion} 更旧，更新会降级，已停止。 / That version cannot update this plugin: ${compatVersion} is compatible with this host but older than the installed ${installedVersion}, so it would be a downgrade. Nothing was changed.`,
-                  })
-                  return
+                  if (!allowDowngrade) {
+                    sendJson(response, 400, {
+                      error: `无法用这个版本更新：它为当前 DSH 兼容，但 ${compatVersion} 比已装的 ${installedVersion} 更旧，更新会降级，已停止。 / That version cannot update this plugin: ${compatVersion} is compatible with this host but older than the installed ${installedVersion}, so it would be a downgrade. Nothing was changed.`,
+                    })
+                    return
+                  }
+                  // The ceiling below answers a different question: has a NEW
+                  // release finished its safety wait. A release older than what
+                  // is already installed was published before this profile's own
+                  // hold began, so running the ceiling anyway would refuse a
+                  // chosen rollback with "no eligible update can be verified"
+                  // (src/routes.ts:8218) — a sentence about an upgrade, in
+                  // answer to a downgrade. pnpm's own release-age refusal, if the
+                  // mirror only imported that build yesterday, is still recovered
+                  // by `withHoistRecovery` (#39) rather than pre-empted here.
+                  downgraded = true
                 }
               }
-              if (desktopStable) {
+              if (desktopStable && !downgraded) {
                 const endpointLatest = await fetchRegistryLatest(name)
                 // What the organization allows as the newest, when it pinned one.
                 const orgNewest = orgPin ?? endpointLatest
@@ -8222,11 +8408,18 @@ export function mountMarketRoutes(
                   return
                 }
                 if (direction !== null && direction < 0) {
-                  logEvent('info', 'update', `${name} refused: the compatible release ${compatVersion} is older than installed=${installedVersion}`)
-                  sendJson(response, 400, {
-                    error: `无法用这个版本更新：它为当前 DSH 兼容，但 ${compatVersion} 比已装的 ${installedVersion} 更旧，更新会降级，已停止。 / That version cannot update this plugin: ${compatVersion} is compatible with this host but older than the installed ${installedVersion}, so it would be a downgrade. Nothing was changed.`,
-                  })
-                  return
+                  if (!allowDowngrade) {
+                    logEvent('info', 'update', `${name} refused: the compatible release ${compatVersion} is older than installed=${installedVersion}`)
+                    sendJson(response, 400, {
+                      error: `无法用这个版本更新：它为当前 DSH 兼容，但 ${compatVersion} 比已装的 ${installedVersion} 更旧，更新会降级，已停止。 / That version cannot update this plugin: ${compatVersion} is compatible with this host but older than the installed ${installedVersion}, so it would be a downgrade. Nothing was changed.`,
+                    })
+                    return
+                  }
+                  // Named in the log because a profile left on an older build is a
+                  // thing an operator has to be able to find afterwards, and it did
+                  // not happen by itself.
+                  logEvent('info', 'update', `${name}: switching to ${compatVersion}, older than installed=${installedVersion}, on explicit request`)
+                  downgraded = true
                 }
                 expectedNpmVersion = compatVersion
               }
@@ -8258,7 +8451,7 @@ export function mountMarketRoutes(
               // at what is installed, and it compares against the target tag
               // rather than `latest`, which is not the tag being installed.
               const refuse = selfChannel === null
-                ? installedVersion !== null && registryLatest !== null && !isUpgrade(installedVersion, registryLatest)
+                ? installedVersion !== null && registryLatest !== null && !downgraded && !isUpgrade(installedVersion, registryLatest)
                 : installedVersion !== null && registryLatest !== null && installedVersion === registryLatest
               // "Already there" is not a failure (#495 by @Ztyss). The two
               // halves of this guard are different events wearing one reply:
@@ -9095,7 +9288,13 @@ export function mountMarketRoutes(
               const direction = beforeVersion !== null && afterVersion !== null
                 ? compareVersions(afterVersion, beforeVersion)
                 : null
-              const unexpectedDowngrade = selfChannel === null && direction !== null && direction < 0
+              // An acknowledged switch to an older release lands BELOW what was
+              // installed, which is exactly what this check exists to catch for
+              // every other request. It stays armed for one thing: getting a
+              // version the user did not name. `targetMismatch` below still
+              // refuses that, so the exemption covers only "we got precisely
+              // the older build that was asked for".
+              const unexpectedDowngrade = selfChannel === null && !downgraded && direction !== null && direction < 0
               // Only a version BELOW the target is a mismatch. `latest` can move
               // forward while pnpm is still downloading — a large plugin gives
               // the author minutes of window — and rejecting the newer release
@@ -9445,6 +9644,10 @@ export function mountMarketRoutes(
             // A user-cancelled run is a quiet outcome, not an error.
             sendJson(response, ok || cancelled ? 200 : result.busy === true ? 409 : 502, {
               ok,
+              // Only ever true for a switch the dialog confirmed as a move to an
+              // older release. The client says "已切到 X" instead of "已更新到 X"
+              // on the strength of this word.
+              downgraded: downgraded || undefined,
               cancelled: cancelled || undefined,
               busy: result.busy || undefined,
               stale: stale || undefined,

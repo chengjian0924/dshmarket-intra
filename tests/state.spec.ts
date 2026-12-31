@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  forgetInstalled, MAX_INSTALL_TIMES, readDisabled, readDisabledThemes, readMarketState, recordInstalled, recordUpdated,
+  forgetInstalled, MAX_INSTALL_TIMES, MAX_UPDATE_SKIPS, readDisabled, readDisabledThemes, readMarketState, recordInstalled, recordUpdated,
   writeDisabled, writeDisabledThemes, writeMarketState,
 } from '../src/hot.ts'
 import {
@@ -180,7 +180,10 @@ describe('market state.json (#60)', () => {
     const dir = stateDir()
     try {
       writeFileSync(join(dir, '.dsh-market', 'state.json'), 'not json')
-      expect(readMarketState(dir)).toEqual({ disabled: new Set(), groups: {}, groupOrder: [], notes: {}, favorites: [], blocked: [], updateExempt: [] })
+      // The empty shape lists every field a reader may index without a guard, so
+      // a truncated file still yields a full object — including the mute list,
+      // whose absence used to make `state.updateSkips.length` throw here.
+      expect(readMarketState(dir)).toEqual({ disabled: new Set(), groups: {}, groupOrder: [], notes: {}, favorites: [], blocked: [], updateExempt: [], updateSkips: [] })
       writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({
         disabled: ['a', 'a', '', 7],
         groups: { work: ['x', 'x', 3] },
@@ -829,6 +832,89 @@ describe('npm registry persisted from the settings card', () => {
         writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({ npmRegistry: bad }))
         expect(readMarketState(dir).npmRegistry, String(bad)).toBeUndefined()
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('per-version reminder mutes', () => {
+  const future = Date.now() + 3 * 86_400_000
+
+  it('round-trips a mute and keeps it through an unrelated write', () => {
+    const dir = stateDir()
+    try {
+      writeMarketState(dir, {
+        disabled: new Set<string>(), groups: {}, groupOrder: [],
+        updateSkips: [{ name: 'dsh-loop', version: '1.2.0', until: future }, { name: 'dsh-notify', version: '0.9.0', until: null }],
+      })
+      expect(readRaw(dir).updateSkips).toEqual([
+        { name: 'dsh-loop', version: '1.2.0', until: future },
+        { name: 'dsh-notify', version: '0.9.0', until: null },
+      ])
+      // A disable toggle writes the state it read, so a mute must not ride out
+      // of the file by accident — it has to come back as data.
+      writeDisabled(dir, new Set(['theme-a']))
+      expect(readMarketState(dir).updateSkips).toHaveLength(2)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('drops an expired mute on read instead of carrying a dead rule', () => {
+    const dir = stateDir()
+    try {
+      writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({
+        updateSkips: [
+          { name: 'dsh-loop', version: '1.2.0', until: Date.now() - 1000 },
+          { name: 'dsh-notify', version: '0.9.0', until: null },
+        ],
+      }))
+      expect(readMarketState(dir).updateSkips).toEqual([{ name: 'dsh-notify', version: '0.9.0', until: null }])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses to trust anything that is not a name, an exact version, or a real deadline', () => {
+    const dir = stateDir()
+    try {
+      const junk: unknown[] = [
+        null, 'dsh-loop', [],
+        { name: '', version: '1.0.0', until: null },
+        { name: 'dsh-loop', version: 'latest', until: null },
+        { name: 'dsh-loop', version: '1.0.0', until: 'tomorrow' },
+        { name: 'dsh-loop', version: 1.0 },
+        { version: '1.0.0', until: null },
+      ]
+      writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({ updateSkips: junk }))
+      expect(readMarketState(dir).updateSkips).toEqual([])
+      // A duplicate of the same pair keeps one entry; two versions of one
+      // plugin are two separate mutes.
+      writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({
+        updateSkips: [
+          { name: 'dsh-loop', version: '1.0.0', until: null },
+          { name: 'dsh-loop', version: '1.0.0', until: null },
+          { name: 'dsh-loop', version: '1.1.0', until: null },
+        ],
+      }))
+      expect(readMarketState(dir).updateSkips).toEqual([
+        { name: 'dsh-loop', version: '1.0.0', until: null },
+        { name: 'dsh-loop', version: '1.1.0', until: null },
+      ])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('caps the list at MAX_UPDATE_SKIPS', () => {
+    const dir = stateDir()
+    try {
+      const many = Array.from({ length: MAX_UPDATE_SKIPS + 20 }, (_unused, index) => ({
+        name: `dsh-p-${String(index)}`, version: '1.0.0', until: null,
+      }))
+      writeFileSync(join(dir, '.dsh-market', 'state.json'), JSON.stringify({ updateSkips: many }))
+      expect(readMarketState(dir).updateSkips).toHaveLength(MAX_UPDATE_SKIPS)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

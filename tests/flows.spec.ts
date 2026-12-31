@@ -647,6 +647,8 @@ const hot = vi.hoisted(() => ({
   favorites: [] as string[],
   blocked: [] as string[],
   updateExempt: [] as string[],
+  /** Per-version reminder mutes, the same shape state.json carries. */
+  updateSkips: [] as { name: string; version: string; until: number | null }[],
   brokenPlugins: undefined as Record<string, { spec: string; reason: string; at: string }> | undefined,
   /** Stands in for the buildEnv line of state.json; undefined = composition. */
   buildEnv: undefined as Record<string, string> | undefined,
@@ -683,6 +685,7 @@ vi.mock('../src/hot.ts', async (importOriginal) => ({
     ...(hot.pluginsTab === false ? { pluginsTab: false } : {}),
     notes: hot.notes, favorites: hot.favorites, blocked: hot.blocked,
     updateExempt: hot.updateExempt,
+    updateSkips: hot.updateSkips,
     ...(hot.brokenPlugins === undefined ? {} : { brokenPlugins: hot.brokenPlugins }),
     buildEnv: hot.buildEnv,
   }),
@@ -699,6 +702,7 @@ vi.mock('../src/hot.ts', async (importOriginal) => ({
     pluginsTab?: boolean
     notes?: Record<string, string>; favorites?: string[]; blocked?: string[]
     updateExempt?: string[]
+    updateSkips?: { name: string; version: string; until: number | null }[]
     brokenPlugins?: Record<string, { spec: string; reason: string; at: string }>
     buildEnv?: Record<string, string>
   }) => {
@@ -725,6 +729,7 @@ vi.mock('../src/hot.ts', async (importOriginal) => ({
     if (state.favorites !== undefined) hot.favorites = state.favorites
     if (state.blocked !== undefined) hot.blocked = state.blocked
     if (state.updateExempt !== undefined) hot.updateExempt = state.updateExempt
+    if (state.updateSkips !== undefined) hot.updateSkips = state.updateSkips
   },
   clearBrokenPluginState: (_dir: string, name: string) => {
     if (hot.brokenPlugins?.[name] === undefined) return false
@@ -12843,6 +12848,125 @@ describe('the way out of a host refusal (#581)', () => {
     expect(newer.status).toBe(200)
     expect(fake.calls.filter(call => call[0] === 'add').at(-1)).toEqual(['add', 'dsh-loop@1.2.0'])
   })
+
+  it('walks back to an older release only when the switch was confirmed', async () => {
+    // The "换版本" entry's whole reason to exist: getting off a build that
+    // broke something. #64 refuses a downgrade nobody asked for, so the route
+    // needs the confirmation, and it needs to keep refusing without it.
+    fake.npm['dsh-loop'] = {
+      latest: '1.3.0',
+      versions: {
+        '0.9.0': { manifest: { dsh: {}, main: 'lib/index.js' }, artifacts: ['lib/index.js'] },
+        '1.0.0': { manifest: { dsh: {}, main: 'lib/index.js' }, artifacts: ['lib/index.js'] },
+        '1.2.0': { manifest: { dsh: {}, main: 'lib/index.js' }, artifacts: ['lib/index.js'] },
+        '1.3.0': { manifest: { dsh: {}, main: 'lib/index.js' }, artifacts: ['lib/index.js'] },
+      },
+    }
+    await bed.dispatch('POST', '/dsh-market/install', { url: 'https://github.com/o/dsh-loop', version: '1.2.0' })
+    const adds = () => fake.calls.filter(call => call[0] === 'add')
+
+    const bare = await bed.dispatch('POST', '/dsh-market/update', { name: 'dsh-loop', compatVersion: '1.0.0' })
+    expect(bare.status).toBe(400)
+    expect(String(bare.json.error)).toContain('降级')
+    expect(adds()).toEqual([['add', 'dsh-loop@1.2.0']])
+
+    const back = await bed.dispatch('POST', '/dsh-market/update', { name: 'dsh-loop', compatVersion: '1.0.0', allowDowngrade: true })
+    expect(back.status).toBe(200)
+    expect(back.json.ok).toBe(true)
+    expect(back.json.downgraded).toBe(true)
+    expect(adds().at(-1)).toEqual(['add', 'dsh-loop@1.0.0'])
+    expect(installedSpec('dsh-loop')).toBe('^1.0.0')
+
+    // An older-than-latest target that is still an UPGRADE needs no
+    // confirmation at all — the flag is not how one gets a specific version.
+    const sideward = await bed.dispatch('POST', '/dsh-market/update', { name: 'dsh-loop', compatVersion: '0.9.0', allowDowngrade: true })
+    expect(sideward.status).toBe(200)
+    expect(sideward.json.downgraded).toBe(true)
+    expect(adds().at(-1)).toEqual(['add', 'dsh-loop@0.9.0'])
+
+    // With no target of its own the flag changes nothing: the plain update
+    // path, forward, and no downgrade word in the answer.
+    const forward = await bed.dispatch('POST', '/dsh-market/update', { name: 'dsh-loop', allowDowngrade: true })
+    expect(forward.status).toBe(200)
+    expect(forward.json.downgraded).toBeUndefined()
+    expect(adds().at(-1)).toEqual(['add', 'dsh-loop@1.3.0'])
+  })
+
+  it('keeps the other guards on a confirmed downgrade', async () => {
+    fake.npm['dsh-loop'] = {
+      latest: '1.3.0',
+      versions: {
+        '1.0.0': { manifest: { dsh: {}, main: 'lib/index.js' }, artifacts: ['lib/index.js'] },
+        '1.3.0': { manifest: { dsh: {}, main: 'lib/index.js' }, artifacts: ['lib/index.js'] },
+      },
+    }
+    await bed.dispatch('POST', '/dsh-market/install', { url: 'https://github.com/o/dsh-loop', version: '1.0.0' })
+
+    // Direction is the ONLY thing the flag unlocks. Landing on the version
+    // already installed is still "nothing to do", not a switch: the row would
+    // otherwise report a change that did not happen.
+    const same = await bed.dispatch('POST', '/dsh-market/update', { name: 'dsh-loop', compatVersion: '1.0.0', allowDowngrade: true })
+    expect(same.status).toBe(200)
+    expect(same.json.skipped).toBe('current')
+    expect(fake.calls.filter(call => call[0] === 'add')).toEqual([['add', 'dsh-loop@1.0.0']])
+
+    expect(fake.calls.filter(call => call[0] === 'add')).toEqual([['add', 'dsh-loop@1.0.0']])
+  })
+})
+
+describe('per-version reminder mute', () => {
+  it('skips a version for a while, forever, or not at all', async () => {
+    const later = await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '1.2.0', days: 3 })
+    expect(later.status).toBe(200)
+    expect(later.json.updateSkips).toHaveLength(1)
+    expect(later.json.until).toBeGreaterThan(Date.now())
+    expect(later.json.until).toBeLessThanOrEqual(Date.now() + 3 * 86_400_000 + 60_000)
+    expect(hot.updateSkips).toEqual([{ name: 'dsh-loop', version: '1.2.0', until: later.json.until }])
+
+    // Re-submitting the same pair re-dates it instead of stacking a second
+    // entry, which is what lets the row offer "7 天" after "3 天".
+    const again = await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '1.2.0', days: 7 })
+    expect(again.json.updateSkips).toHaveLength(1)
+    expect(again.json.until).toBeGreaterThan(later.json.until!)
+
+    const forever = await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '1.2.0' })
+    expect(forever.json.updateSkips).toEqual([{ name: 'dsh-loop', version: '1.2.0', until: null }])
+
+    const listed = await bed.dispatch('GET', '/dsh-market/installed')
+    expect(listed.json.updateSkips).toEqual([{ name: 'dsh-loop', version: '1.2.0', until: null }])
+
+    const clear = await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '1.2.0', action: 'clear' })
+    expect(clear.status).toBe(200)
+    expect(clear.json.updateSkips).toEqual([])
+    expect(hot.updateSkips ?? []).toEqual([])
+
+    // Clearing what was never muted is not a failure — the undo button has no
+    // way to know the entry already expired out from under it.
+    expect((await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '1.2.0', action: 'clear' })).status).toBe(200)
+  })
+
+  it('refuses to mute something that is not a version', async () => {
+    expect((await bed.dispatch('POST', '/dsh-market/update-skip', { name: '', version: '1.2.0' })).status).toBe(400)
+    expect((await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '' })).status).toBe(400)
+    expect((await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: 'latest' })).status).toBe(400)
+    expect((await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '1.2.0', days: 0 })).status).toBe(400)
+    expect((await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '1.2.0', days: -2 })).status).toBe(400)
+    expect((await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '1.2.0', days: 'three' })).status).toBe(400)
+    expect((await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '1.2.0' }, { crossOrigin: true })).status).toBe(403)
+    expect((await bed.dispatch('GET', '/dsh-market/update-skip')).status).toBe(405)
+    expect(hot.updateSkips ?? []).toEqual([])
+  })
+
+  it('clamps a mute dated past the horizon and caps the list', async () => {
+    const far = await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-loop', version: '1.0.0', days: 3650 })
+    expect(far.status).toBe(200)
+    expect(far.json.until!).toBeLessThanOrEqual(Date.now() + 90 * 86_400_000 + 60_000)
+
+    hot.updateSkips = Array.from({ length: 500 }, (_, index) => ({ name: `dsh-p-${index}`, version: '1.0.0', until: null }))
+    const overflow = await bed.dispatch('POST', '/dsh-market/update-skip', { name: 'dsh-one-more', version: '1.0.0' })
+    expect(overflow.status).toBe(400)
+    expect(hot.updateSkips).toHaveLength(500)
+  })
 })
 
 describe('a pinned install is judged on its own release, not on latest (#581)', () => {
@@ -14902,6 +15026,85 @@ describe('organization policy enforcement on update, migration, and compatibilit
     expect(String(res.json.error)).toContain('self-updates')
     expect(fake.calls).toEqual([])
   })
+
+  it('lists every installable release for the version dropdown, filtered the way install filters', async () => {
+    const HOST_VERSION = '1.85.3'
+    const app = join(home, 'resources', 'app')
+    mkdirSync(app, { recursive: true })
+    writeFileSync(join(app, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-desktop', version: HOST_VERSION }))
+    // A flat Desktop shell reports its version only when the bundled split
+    // runtime agrees with it, so the host is invisible without these four.
+    for (const pkg of ['dsh-base', 'dsh-web-app', 'dsh-web', 'dsh-settings']) {
+      const dir = join(app, 'node_modules', '@deepseek-ai', pkg)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: `@deepseek-ai/${pkg}`, version: HOST_VERSION }))
+    }
+    Object.defineProperty(process, 'resourcesPath', { value: join(home, 'resources'), configurable: true })
+    fake.npm['dsh-loop'] = {
+      latest: '1.4.0',
+      versions: Object.fromEntries(['1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0', '1.5.0-beta.1']
+        .map(version => [version, { manifest: { dsh: {}, main: 'lib/index.js' }, artifacts: ['lib/index.js'] }])),
+    }
+    const history = ['1.0.0', '1.1.0', '1.2.0', '1.3.0', '1.4.0', '1.5.0-beta.1']
+    const release = (version: string) => ({
+      name: 'dsh-loop',
+      version,
+      // 1.4.0 wants a host that does not exist yet; 1.2.0 says nothing about the
+      // host at all. install refuses the first and accepts the second, so the
+      // list must too — a dropdown that hid 1.2.0 would be hiding a version the
+      // user could install, and one that showed 1.4.0 would be offering a 400.
+      ...(version === '1.2.0'
+        ? {}
+        : { engines: { dsh: version === '1.4.0' ? '>=99.0.0' : `>=${HOST_VERSION}` } }),
+      'dist-tags': { latest: '1.4.0' },
+    })
+    vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
+      const url = String(input)
+      if (/\/dsh-loop(?:\?t=\d+)?$/.test(url)) return new Response(JSON.stringify({
+        'dist-tags': { latest: '1.4.0' },
+        versions: Object.fromEntries(history.map(v => [v, release(v)])),
+      }))
+      return new Response('{}', { status: 404 })
+    }))
+
+    const listed = await bed.dispatch('POST', '/dsh-market/find-compatible', { npmName: 'dsh-loop', list: true })
+    expect(listed.status).toBe(200)
+    expect(listed.json.versions.map((v: { version: string }) => v.version))
+      .toEqual(['1.5.0-beta.1', '1.3.0', '1.2.0', '1.1.0', '1.0.0'])
+    expect(listed.json.versions[0].newest).toBe(true)
+    expect(listed.json.versions.slice(1).every((v: { newest: boolean }) => v.newest === false)).toBe(true)
+    expect(listed.json).toMatchObject({ reason: null, pinned: null, truncated: false, latest: '1.4.0' })
+    // The one-version answer is untouched by the new flag, so an older client
+    // still gets exactly what it asked for.
+    expect(listed.json.compatibleVersion).toBeUndefined()
+
+    // An organization pin narrows the list to what the user is actually allowed
+    // to install, and names itself so the dialog can say why the rest is gone.
+    writePolicy({ pins: { 'dsh-loop': '1.1.0' } })
+    const pinned = await bed.dispatch('POST', '/dsh-market/find-compatible', { npmName: 'dsh-loop', list: true })
+    expect(pinned.json.versions.map((v: { version: string }) => v.version)).toEqual(['1.1.0'])
+    expect(pinned.json.pinned).toBe('1.1.0')
+
+    // A pin this host cannot run is no more installable here than on /install:
+    // the dropdown comes back empty with a reason instead of a dead button.
+    writePolicy({ pins: { 'dsh-loop': '1.4.0' } })
+    const refusedPin = await bed.dispatch('POST', '/dsh-market/find-compatible', { npmName: 'dsh-loop', list: true })
+    expect(refusedPin.json.versions).toEqual([])
+    expect(refusedPin.json.reason).toBe('no-versions')
+
+    // An update offers only newer releases, so the dropdown cannot hand the
+    // user a downgrade behind an "Update" label.
+    writePolicy({})
+    seedInstalledNpm('dsh-loop', '1.1.0')
+    const upgraded = await bed.dispatch('POST', '/dsh-market/find-compatible', { npmName: 'dsh-loop', list: true, upgradeOnly: true })
+    expect(upgraded.json.versions.map((v: { version: string }) => v.version))
+      .toEqual(['1.5.0-beta.1', '1.3.0', '1.2.0'])
+
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('registry offline') }))
+    const offline = await bed.dispatch('POST', '/dsh-market/find-compatible', { npmName: 'dsh-loop', list: true })
+    expect(offline.status).toBe(200)
+    expect(offline.json).toMatchObject({ versions: [], reason: 'registry-unreachable', pinned: null, truncated: false })
+  })
 })
 
 describe('post-read admission and internal replay safeguards (#1345)', () => {
@@ -15083,4 +15286,3 @@ describe('post-read admission and internal replay safeguards (#1345)', () => {
     }
   })
 })
-

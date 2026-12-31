@@ -22,8 +22,30 @@ export interface UpdateNotificationSnapshot {
   /** Stable opaque profile identity for client-side read receipts. */
   profileKey?: string
   updateExempt: string[]
+  /**
+   * Reminders muted for ONE version ({@link UpdateSkip}), not for the plugin.
+   *
+   * Sent whole: which version is quiet and until when is a fact the page needs
+   * to offer "undo" and to tell "已跳过 1.2.3" apart from "已是最新". Expiry is
+   * compared client-side too, because a reminder that stayed quiet past its
+   * own deadline reads as a broken switch.
+   */
+  updateSkips: UpdateSkip[]
   disabled: string[]
   blocked: string[]
+}
+
+/**
+ * A version the user asked not to be reminded about.
+ *
+ * `until` is an epoch-millisecond deadline for "remind me later"; `null` is
+ * the permanent form, which ends by itself when a NEWER release shows up — the
+ * mute is on a build, never on the plugin's future.
+ */
+export interface UpdateSkip {
+  name: string
+  version: string
+  until: number | null
 }
 
 export interface UpdateNotificationInventory {
@@ -39,7 +61,7 @@ interface MonitorDependencies {
   enabled: boolean
   intervalHours?: UpdateCheckIntervalHours
   inventory(): UpdateNotificationInventory
-  preferences(): Pick<UpdateNotificationSnapshot, 'updateExempt' | 'disabled' | 'blocked'>
+  preferences(): Pick<UpdateNotificationSnapshot, 'updateExempt' | 'updateSkips' | 'disabled' | 'blocked'>
   check(force: boolean): Promise<{ updates: Record<string, UpdateStatus>; error?: string }>
   /**
    * Applied to every answer on the way out, never stored: facts that change

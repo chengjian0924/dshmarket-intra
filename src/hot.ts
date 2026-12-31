@@ -21,6 +21,8 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isUpdateCheckIntervalHours, type UpdateCheckIntervalHours } from './update-notification-settings.ts'
+import { isExactReleaseVersion } from './release-candidates.ts'
+import type { UpdateSkip } from './update-notifications.ts'
 import type { FiberState } from '@deepseek-ai/cordis'
 import { asChannel, type Channel } from './channels.ts'
 import { asRegion, normalizeGithubProxy, normalizeNpmRegistry, type Region } from './regions.ts'
@@ -497,6 +499,21 @@ export interface MarketState {
    * An empty array is how the last name is removed.
    */
   updateExempt?: string[]
+  /**
+   * Per-version reminders the user muted ({@link MAX_UPDATE_SKIPS}).
+   *
+   * `updateExempt` is a plugin-level "never again"; this is the answer to
+   * "not this build". A plugin sits in one row for a reason — it may not have
+   * a release the user would rather run, it may be mid-task, or the new build
+   * may be one they intend to take later. Asking them to choose between a
+   * permanent mute and a nightly nag made both wrong.
+   *
+   * `until` is the epoch-ms deadline of a "remind me later"; `null` means the
+   * version is skipped until a NEWER one appears. Entries are pruned on read,
+   * so an expired skip is gone rather than kept and ignored, and a version
+   * bump is never silenced by an old mute.
+   */
+  updateSkips?: UpdateSkip[]
   /** Background update checks run only after an explicit opt-in. */
   backgroundUpdateChecks?: boolean
   /** Polling cadence; absent or invalid legacy values use the six-hour default. */
@@ -662,6 +679,12 @@ export const MAX_BLOCKED = 500
 /** Upper bound on the persistent do-not-remind list (#728). */
 export const MAX_UPDATE_EXEMPT = 500
 
+/** Upper bound on muted per-version reminders kept in state.json. */
+export const MAX_UPDATE_SKIPS = 500
+
+/** The longest "remind me later" a client may ask for, in days. */
+export const MAX_UPDATE_SKIP_DAYS = 90
+
 /** npm package names are at most 214 characters. Longer values are not names. */
 export const MAX_BLOCKED_NAME = 214
 
@@ -698,6 +721,42 @@ function blockedNames(value: unknown): string[] {
 /** Package names the user may stop being reminded about. */
 function updateExemptNames(value: unknown): string[] {
   return cappedPackageNames(value, MAX_UPDATE_EXEMPT)
+}
+
+/**
+ * Muted per-version reminders, pruned and capped (#1485 ask).
+ *
+ * Stored state is untrusted, so every field is re-derived rather than copied:
+ * a name longer than a package name, a version that is not an exact release,
+ * or an `until` that is not a real future instant all drop the entry instead
+ * of reaching the page as a mute nobody can see or undo. Expired entries are
+ * dropped here rather than filtered at every reader, which is also how an old
+ * "remind me later" gets cleaned out of state.json without a GC pass.
+ */
+function updateSkipsFromUnknown(value: unknown, now = Date.now()): UpdateSkip[] {
+  if (!Array.isArray(value)) return []
+  const out: UpdateSkip[] = []
+  for (const raw of value) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const entry = raw as { name?: unknown; version?: unknown; until?: unknown }
+    if (typeof entry.name !== 'string' || entry.name.trim() === '') continue
+    // The same shape the update lists and the version picker speak, so a skip
+    // can never be stored in a form that no reminder will ever match.
+    if (!isExactReleaseVersion(entry.version)) continue
+    const name = entry.name.trim().slice(0, MAX_BLOCKED_NAME)
+    // `null` is the permanent form. A number has to be a future instant.
+    let until: number | null = null
+    if (typeof entry.until === 'number' && Number.isFinite(entry.until)) {
+      if (entry.until <= now) continue
+      until = Math.round(entry.until)
+    } else if (entry.until !== null && entry.until !== undefined) {
+      continue
+    }
+    if (out.some(other => other.name === name && other.version === entry.version)) continue
+    out.push({ name, version: entry.version, until })
+    if (out.length >= MAX_UPDATE_SKIPS) break
+  }
+  return out
 }
 
 /**
@@ -896,6 +955,7 @@ export function readMarketState(profileDir: string): MarketState {
       userCatalogs?: unknown
       blocked?: unknown
       updateExempt?: unknown
+      updateSkips?: unknown
       backgroundUpdateChecks?: unknown
       backgroundUpdateIntervalHours?: unknown
       brokenPlugins?: unknown
@@ -924,6 +984,7 @@ export function readMarketState(profileDir: string): MarketState {
     const npmRegistry = normalizeNpmRegistry(state.npmRegistry) ?? undefined
     const brokenPlugins = brokenPluginsFromUnknown(state.brokenPlugins)
     const installTimes = installTimesFromUnknown(state.installTimes)
+    const updateSkips = updateSkipsFromUnknown(state.updateSkips)
     // The order and the map are two halves of one fact, and a state file can
     // carry them out of step (#964): the UI then lists a group the routes
     // cannot find, so "assign to" and even "delete" answer group-not-found
@@ -947,6 +1008,7 @@ export function readMarketState(profileDir: string): MarketState {
       favorites: favoriteUrls(state.favorites),
       blocked: blockedNames(state.blocked),
       updateExempt: updateExemptNames(state.updateExempt),
+      updateSkips,
       ...(typeof state.backgroundUpdateChecks === 'boolean' ? { backgroundUpdateChecks: state.backgroundUpdateChecks } : {}),
       ...(isUpdateCheckIntervalHours(state.backgroundUpdateIntervalHours) ? { backgroundUpdateIntervalHours: state.backgroundUpdateIntervalHours } : {}),
       ...(githubProxy === null ? {} : { githubProxy }),
@@ -972,7 +1034,7 @@ export function readMarketState(profileDir: string): MarketState {
     if (!(error !== null && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'ENOENT')) {
       logEvent('warn', 'state', `market state could not be read (${error instanceof Error ? error.message : String(error)}) — starting from an empty state`)
     }
-    return { disabled: new Set(), groups: {}, groupOrder: [], notes: {}, favorites: [], blocked: [], updateExempt: [] }
+    return { disabled: new Set(), groups: {}, groupOrder: [], notes: {}, favorites: [], blocked: [], updateExempt: [], updateSkips: [] }
   }
 }
 
@@ -1059,6 +1121,10 @@ function writeState(profileDir: string, state: MarketState, ownStamps: boolean):
   const userCatalogs = state.userCatalogs ?? onDisk.userCatalogs ?? []
   const blocked = state.blocked ?? onDisk.blocked ?? []
   const updateExempt = state.updateExempt ?? onDisk.updateExempt ?? []
+  // Silence is the default, not an instruction: a writer that never mentions
+  // mutes leaves the ones on disk alone. The skip route reads the state first
+  // and sends the whole list back, so an explicit empty array is the clear.
+  const updateSkips = state.updateSkips ?? onDisk.updateSkips ?? []
   const backgroundUpdateChecks = state.backgroundUpdateChecks ?? onDisk.backgroundUpdateChecks
   const backgroundUpdateIntervalHours = state.backgroundUpdateIntervalHours ?? onDisk.backgroundUpdateIntervalHours
   // This field does have a clear action ("restore automatic"). As with
@@ -1097,6 +1163,7 @@ function writeState(profileDir: string, state: MarketState, ownStamps: boolean):
     ...(userCatalogs.length > 0 ? { userCatalogs } : {}),
     ...(blocked.length > 0 ? { blocked } : {}),
     ...(updateExempt.length > 0 ? { updateExempt } : {}),
+    ...(updateSkips.length > 0 ? { updateSkips } : {}),
     ...(typeof backgroundUpdateChecks === 'boolean' ? { backgroundUpdateChecks } : {}),
     ...(isUpdateCheckIntervalHours(backgroundUpdateIntervalHours) ? { backgroundUpdateIntervalHours } : {}),
     ...(Object.keys(notes).length > 0 ? { notes } : {}),

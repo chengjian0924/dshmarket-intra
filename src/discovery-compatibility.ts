@@ -544,6 +544,95 @@ export class DiscoveryManifestIndex {
 }
 
 /**
+ * One release read out of a packument, judged against the running host.
+ */
+export interface VersionCandidate {
+  version: string
+  /** The publish time, when the registry publishes one — mirrors differ. */
+  published: string | null
+  /** This host's verdict for THIS release, never for `latest`. */
+  status: HostCompatibilityStatus
+}
+
+export interface VersionListing {
+  /** Newer first. Empty means the packument held no release that survived the filter. */
+  versions: VersionCandidate[]
+  /** The release the registry itself calls `latest`, when it declares one. */
+  latest: string | null
+}
+
+export interface VersionFilter {
+  /** Keep releases NEWER than this — what an update needs. */
+  minimumVersionExclusive?: string | null
+  /** Never offer anything above this (an organization pin). */
+  maximumVersionInclusive?: string | null
+  /** Narrow to a single release (an organization pin's exact hold). */
+  exactVersion?: string | null
+  /** Drop prereleases. */
+  stableOnly?: boolean
+}
+
+/**
+ * Read one packument and judge EVERY release in it against this host.
+ *
+ * The single source of the version-history answer: the release list the
+ * install dialog drops down, and the one-version answer the refusal dialog
+ * offers, both come out of this walk, so they cannot disagree with each other
+ * or drift from {@link deriveHostCompatibility}'s rules.
+ *
+ * Prereleases stay in, and are ordered so a release outranks its own
+ * prereleases: this ecosystem's host line is often a prerelease and plugins
+ * declare against it by name.
+ *
+ * @returns null when the packument cannot be read or carries no version map —
+ *   distinct from an empty list, which means the registry answered and had
+ *   nothing, because the dialog has to say those two things differently.
+ */
+export async function listVersions(
+  npmName: string,
+  hostVersion: string | null,
+  hostPackages: ReadonlySet<string>,
+  registry: string,
+  fetcher: FetchLike = marketFetch,
+  filter: VersionFilter = {},
+): Promise<VersionListing | null> {
+  const minimum = filter.minimumVersionExclusive ?? null
+  const maximum = filter.maximumVersionInclusive ?? null
+  const exact = filter.exactVersion ?? null
+  if (maximum !== null && !isSemver(maximum)) return null
+  if (exact !== null && !isSemver(exact)) return null
+  let doc: unknown
+  try {
+    const res = await fetcher(
+      `${registryFor(npmName, registry)}/${encodeURIComponent(npmName)}`,
+      { signal: AbortSignal.timeout(15_000), headers: { accept: 'application/json', 'user-agent': 'dsh-market' } },
+    )
+    if (!res.ok) return null
+    doc = await res.json()
+  } catch {
+    return null
+  }
+  const versions = record(record(doc)?.versions)
+  if (versions === null) return null
+  const times = record(record(doc)?.time)
+  const distTags = record(record(doc)?.['dist-tags'])
+  const candidates = Object.keys(versions)
+    .filter(version => isSemver(version)
+      && (!filter.stableOnly || isStableReleaseVersion(version))
+      && (minimum === null || compareSemver(version, minimum) > 0)
+      && (maximum === null || compareSemver(version, maximum) <= 0)
+      && (exact === null || version === exact))
+    .sort((left, right) => compareSemver(right, left))
+    .map(version => ({
+      version,
+      published: typeof times?.[version] === 'string' ? times[version] as string : null,
+      status: deriveHostCompatibility(manifestFacts(versions[version]), hostVersion, hostPackages).status,
+    }))
+  const latest = typeof distTags?.latest === 'string' && isSemver(distTags.latest) ? distTags.latest : null
+  return { versions: candidates, latest }
+}
+
+/**
  * The newest release of `npmName` whose own declarations this host satisfies.
  *
  * The answer to "the newest version is too new for this host — what CAN I
@@ -554,11 +643,6 @@ export class DiscoveryManifestIndex {
  * skipped rather than offered: pinning a release as "compatible" on the
  * strength of a missing field would be the same guess this whole check exists
  * to avoid.
- *
- * Prereleases are included, and ordered properly (a release outranks its own
- * prereleases): in this ecosystem the host line is often a prerelease, and
- * plugins declare against it by name — skipping them would report "none
- * found" where the fix exists.
  *
  * `minimumVersionExclusive` restricts the search to releases NEWER than the
  * installed one, which is what an update needs: suggesting a downgrade is not
@@ -582,32 +666,8 @@ export async function findCompatibleVersion(
   maximumVersionInclusive: string | null = null,
   exactVersion: string | null = null,
 ): Promise<string | null> {
-  if (maximumVersionInclusive !== null && !isSemver(maximumVersionInclusive)) return null
-  if (exactVersion !== null && !isSemver(exactVersion)) return null
-  let doc: unknown
-  try {
-    const res = await fetcher(
-      `${registryFor(npmName, registry)}/${encodeURIComponent(npmName)}`,
-      { signal: AbortSignal.timeout(15_000), headers: { accept: 'application/json', 'user-agent': 'dsh-market' } },
-    )
-    if (!res.ok) return null
-    doc = await res.json()
-  } catch {
-    return null
-  }
-  const versions = record(record(doc)?.versions)
-  if (versions === null) return null
-  const candidates = Object.keys(versions)
-    .filter(version => isSemver(version)
-      && (!stableOnly || isStableReleaseVersion(version))
-      && (minimumVersionExclusive === null || compareSemver(version, minimumVersionExclusive) > 0)
-      && (maximumVersionInclusive === null || compareSemver(version, maximumVersionInclusive) <= 0)
-      && (exactVersion === null || version === exactVersion))
-    .sort((left, right) => compareSemver(right, left))
-  for (const version of candidates) {
-    if (deriveHostCompatibility(manifestFacts(versions[version]), hostVersion, hostPackages).status === 'compatible') {
-      return version
-    }
-  }
-  return null
+  const listing = await listVersions(npmName, hostVersion, hostPackages, registry, fetcher, {
+    minimumVersionExclusive, stableOnly, maximumVersionInclusive, exactVersion,
+  })
+  return listing?.versions.find(candidate => candidate.status === 'compatible')?.version ?? null
 }

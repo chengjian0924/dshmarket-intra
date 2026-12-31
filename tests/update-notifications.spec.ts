@@ -6,6 +6,7 @@ import { createUpdateNotificationMonitor, UPDATE_CHECK_INTERVAL_MS, UPDATE_CHECK
 import { readMarketState, writeMarketState } from '../src/hot.ts'
 import { UPDATE_CHECK_INTERVAL_HOURS, type UpdateCheckIntervalHours } from '../src/update-notification-settings.ts'
 import type { UpdateStatus } from '../src/updates.ts'
+import type { UpdateSkip } from '../src/update-notifications.ts'
 
 const available = (version = '1.0.0', latest = '2.0.0'): UpdateStatus => ({ kind: 'npm', version, current: version, latest, updateAvailable: true })
 const unavailable: UpdateStatus = { kind: 'npm', version: '1.0.0', current: null, latest: null, updateAvailable: false, checkError: 'unavailable' }
@@ -13,7 +14,7 @@ const unavailable: UpdateStatus = { kind: 'npm', version: '1.0.0', current: null
 function setup(enabled = true, intervalHours?: UpdateCheckIntervalHours) {
   let context = 'web:stable'
   let packages: Record<string, string> = { widget: 'npm:widget@1.0.0' }
-  let preferences = { updateExempt: [] as string[], disabled: [] as string[], blocked: [] as string[] }
+  let preferences = { updateExempt: [] as string[], updateSkips: [] as UpdateSkip[], disabled: [] as string[], blocked: [] as string[] }
   const check = vi.fn(async (_force: boolean): Promise<{ updates: Record<string, UpdateStatus>; error?: string }> => ({ updates: { widget: available() } }))
   const monitor = createUpdateNotificationMonitor({
     boot: 'boot-a', enabled, intervalHours, inventory: () => ({ context, packages }),
@@ -43,6 +44,24 @@ describe('background update notifications', () => {
     expect(monitor.snapshot()).toMatchObject({ checkedAt: 1_030_000, lastSuccessAt: 1_030_000, stale: false, updates: { widget: available() } })
     await vi.advanceTimersByTimeAsync(UPDATE_CHECK_INTERVAL_MS)
     expect(check).toHaveBeenCalledTimes(2)
+    monitor.dispose()
+  })
+
+  it('hands per-version mutes to the reader whole and decides nothing itself', async () => {
+    const { monitor, setPreferences } = setup()
+    await vi.advanceTimersByTimeAsync(UPDATE_CHECK_START_DELAY_MS)
+    const skip: UpdateSkip = { name: 'widget', version: '2.0.0', until: Date.now() + 3 * 86_400_000 }
+    setPreferences({ updateExempt: [], updateSkips: [skip], disabled: [], blocked: [] })
+    // The mute travels as data: the same release stays in `updates`, because
+    // muting a reminder is not the same as there being no update. Whether the
+    // deadline has passed is the reader's call too — a mute that expired while
+    // the page slept has to come back on its own, with no write to undo it.
+    const snapshot = monitor.snapshot()
+    expect(snapshot.updateSkips).toEqual([skip])
+    expect(Object.keys(snapshot.updates)).toEqual(['widget'])
+    // A mute cleared between reads is gone on the next read, without a recheck.
+    setPreferences({ updateExempt: [], updateSkips: [], disabled: [], blocked: [] })
+    expect(monitor.snapshot().updateSkips).toEqual([])
     monitor.dispose()
   })
 
