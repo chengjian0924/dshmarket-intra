@@ -15,6 +15,11 @@ data/readmes-snapshot.json
 # the throwaway directories the offline-bundle script and its probes write.
 .scratch/
 run-*/
+# The bundle staged for the intranet npm registry: tarballs plus a README that
+# lists each one's sha256. It records one machine's delivery, not the state of
+# this repository — `*.tgz` above already keeps the packages out, and this line
+# keeps the README and checksums from sitting in `git status` on every sync.
+npm-import/
 
 # A checkout can be pointed at a private registry through a local .npmrc; that
 # file names one machine's registry and must not travel with the repository.
