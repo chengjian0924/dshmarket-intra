@@ -82,6 +82,49 @@
 
 ---
 
+## 每轮同步与发版
+
+一轮 = 一次上游发布：合并、验收、收口、出包。顺序里最要紧的一条是**标签最后打**——标签一推就出包、就建 Release，而完整 CI 只挂在 `main` 上。先让 CI 绿，再打标签；万一挂了，不存在"已经放出去一个坏版本要撤"。
+
+```sh
+# 1 从 main 起线。起点必须是 main，别从标签或上轮那条旧分支起。
+git fetch origin --tags
+git switch -c sync/upstream-1.89.4 main
+
+# 2 整段吸收上游
+git merge v1.89.4
+#    两边都改过的文件逐行判：功能改动取上游，内网这几件事保住——
+#    内网源、离线模式、换版本、按版本静音。
+#    client/client.js 和 package-lock.json 不手工挑：重新构建 / 重装生成。
+
+# 3 定版本号，并把版本号烧进构建产物（为什么这么起，见「版本号怎么起」）
+npm version 1.89.4-intra.1 --no-git-tag-version
+npm run build
+npm run check
+
+# 4 本地验收
+npx vitest run
+#    再起宿主手工点一遍：装某版、退某版、静音、离线导入
+
+git commit -am "chore(release): 内网版本号 1.89.4-intra.1"   # 若第 3 步还没提
+git push private sync/upstream-1.89.4     # 纯备份，sync 分支不触发流水线
+
+# 5 收口：把这条线挪回 main，让完整 CI 跑起来
+git switch main
+git merge --ff-only sync/upstream-1.89.4
+git push private main
+
+# 6 main 的 CI 绿了才发版
+git tag v1.89.4-intra.1
+git push private v1.89.4-intra.1          # package.yml 出包 + 建 Release
+```
+
+第 5 步用 `--ff-only` 是故意的：这期间 `main` 要是被推过新东西，纯快进会被直接拒绝，提醒你重新合一次、重新验一次——别改成真 merge 硬提上去。sync 分支留着还是删掉都行，它不承载版本；发版承载在 `main` 和标签上，Release 正文里那些 `blob/main/...` 链接因此总是对的。
+
+`main` 的完整流水线实测十几二十分钟（二十多个作业并行，上游一轮会把宿主版本泳道加到 15 条）。`ci.yml` 注释里那句「跑满约 475 分钟」是按 Windows 十倍折算的**计费分钟**，不是你要等的时间。纯文档提交被 `paths-ignore` 挡着，不触发。
+
+---
+
 ## 一次性准备：在能上网的机器上打包
 
 市场自己那个包，两个来源，挑一个：
@@ -89,7 +132,7 @@
 **GitHub 出包（推荐）**：推一个 `v*` 标签，Actions 跑完 `npm run check` 和 `preflight`，再 `npm pack`，把 `.tgz` 挂到同名 Release 上，并附 SHA-256。你只要下载那一个文件，这台机器不用装依赖。
 
 ```sh
-gh release download v1.88.8-intra.1 -R <你的仓库> -p '*.tgz'
+gh release download v1.89.3-intra.1 -R <你的仓库> -p '*.tgz'
 ```
 
 仓库是 public，Release 页面那个链接谁都能下。但内网机器连不到 github.com，所以还是把下下来的 `.tgz` 用你自己的通道传进去，别指望内网那边点链接。
@@ -136,11 +179,11 @@ offline-bundle/
 
 ### 版本号怎么起
 
-本仓库是上游的分叉，版本号写成 `<上游版本>-intra.<序号>`，现在是 `1.88.8-intra.1`。同一个源里一个版本号只能有一份，跟上游同名就会互相挡：你推的 1.88.8 和上游的 1.88.8 内容不同，装到哪个全看源里先有了谁。
+本仓库是上游的分叉，版本号写成 `<上游版本>-intra.<序号>`，现在是 `1.89.3-intra.1`。同一个源里一个版本号只能有一份，跟上游同名就会互相挡：你推的 1.88.8 和上游的 1.88.8 内容不同，装到哪个全看源里先有了谁。
 
 `-intra.1` 是预发布号，而 npm 的版本范围默认**不匹配**预发布版本，由此两条要注意：
 
-- **装的时候要写全版本号**：`dshmarket@1.88.8-intra.1`。写成 `^1.88.0` 或者跟着 `latest` 走，都装不到这个包（除非你把内网源的 `latest` 标签指到它）。
+- **装的时候要写全版本号**：`dshmarket@1.89.3-intra.1`。写成 `^1.89.0` 或者跟着 `latest` 走，都装不到这个包（除非你把内网源的 `latest` 标签指到它）。
 - **内网源开着 uplink 时（Verdaccio 的 `uplinks`、Nexus 的 group），上游那份 `dshmarket@1.88.8` 在这个源里是看得见的**，市场的更新检查可能把它当成新版本推给你。上游那份没有本仓库的内网改动，装上就把离线模式弄丢了。挡掉它二选一：
   - 内网源给 `dshmarket` 单独一段配置、不给它 uplink（Verdaccio 里就是不写 `proxy`），这个包只留你们自己发的版本；
   - 或者在市场的「更新插件市场」卡片上选**一直不提醒更新**（设置里也可以整体关掉「自动检查更新」）。前者只是不再提醒，新版本仍会列出；后者才是真不去问源。
@@ -153,8 +196,9 @@ npm version 1.88.9-intra.1 --no-git-tag-version   # package.json 和 package-loc
 npm run build                                     # client/client.js 是入库的构建产物，CLIENT_VERSION 跟着走
 npm run check
 git commit -am "chore(release): 内网版本号 1.88.9-intra.1"
-git tag v1.88.9-intra.1 && git push <remote> main v1.88.9-intra.1
 ```
+
+标签**不在这里打**：等这条线并进 `main`、`main` 的 CI 跑绿之后再打（见上面「每轮同步与发版」第 6 步）。先推 `main`、后单独推标签，才不会出现"Release 已建、CI 还没验"的中间态。
 
 package.yml 会核对标签跟 package.json 里的版本号是否一致，对不上直接失败，错误信息就写着「改版本号请提交 package.json，不要只打 tag」。
 
