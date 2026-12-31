@@ -48,6 +48,11 @@ import { useSponsorsStore } from './sponsors-store.ts'
 import { sponsorOfPlugin, trackSponsoredCarouselClick } from './sponsored-plugins.ts'
 import { GithubRepoMark } from './MarketLogo.tsx'
 import { CardDesc } from './MarketLayout.tsx'
+import {
+  clearUpdateSkip, isUpdateOffer, isUpdateSkipped, reportUpdateSkip, skipUpdateVersion,
+  UPDATE_REMIND_LATER_DAYS, updateSkipNoticeText, useUpdateNotifications,
+} from './update-notifications.ts'
+import { canSwitchInstalledVersion } from './market-switch-version.ts'
 import type { MarketStateCtx } from './market-state.tsx'
 import type { MarketGroupsBackupCtx } from './market-groups-backup.ts'
 import type { MarketSyncCtx } from './market-sync.ts'
@@ -106,6 +111,24 @@ export function useMarketRender(c: MarketRenderIn) {
     toggleUpdateExempt, togglingName, updateCheck, updateExemptSet, updatedNames, updates,
     updatingAll, updatingName, visibleCats,
   } = c
+  // Muted releases live in the notification snapshot the page already holds;
+  // reading it here is what keeps the card menu honest about a choice that was
+  // already made — offering "skip this version" again on a version that is
+  // already quiet is how a switch gets mistaken for a broken one.
+  const notificationSnapshot = useUpdateNotifications()
+  /** The per-version mute, shared with the update panel: one store, one notice, one sentence. */
+  const muteUpdate = (name: string, version: string, later: boolean): void => {
+    void skipUpdateVersion(name, version, later ? UPDATE_REMIND_LATER_DAYS : null).then(result => {
+      reportUpdateSkip(result.ok
+        ? updateSkipNoticeText(t, later ? 'later' : 'skip', later ? String(UPDATE_REMIND_LATER_DAYS) : version)
+        : result.error ?? t('updateSkipFailed'))
+    })
+  }
+  const unmuteUpdate = (name: string, version: string): void => {
+    void clearUpdateSkip(name, version).then(result => {
+      reportUpdateSkip(result.ok ? updateSkipNoticeText(t, 'undo', '') : result.error ?? t('updateSkipFailed'))
+    })
+  }
   const discoverCatalog = data ?? catalogPreview
   const categoryNames = discoverCatalog?.categories
 // #558: count restart-pending session changes (restartNames), not every
@@ -291,10 +314,31 @@ export function useMarketRender(c: MarketRenderIn) {
     const localDev = isLocalDev(spec, status)
     const exempt = updateExemptSet.has(name)
     const updatable = isPluginUpdatable(name, spec, status, updatedNames)
+    // The row carries no version control of its own: switching is a four-step
+    // decision (see what exists → pick → say whether it walks back → confirm),
+    // and the detail dialog is where those steps have room. This item only
+    // opens that dialog, and only when the dialog will really show the section —
+    // one judge, so a menu row can never lead to a dead end.
+    const switchable = entry !== undefined && canSwitchInstalledVersion({
+      spec,
+      kind: status?.kind,
+      npmName: entry.npm ?? name,
+      pinned: entry.pinned !== undefined,
+    })
+    // "Not this build" needs a build to say no to. The offered release comes
+    // from the same status the row's update chip uses, so the menu cannot mute
+    // a version the row is not offering.
+    const skipTarget = status === undefined ? null : offeredUpdateVersion(status)
+    const skipped = skipTarget !== null && isUpdateSkipped(notificationSnapshot, name)
     // A plain checkout has no release feed to remind about. A local package the
     // catalog can replace does (restoreRequired), and an existing entry stays
     // reachable so it can still be removed.
     const showExempt = !localDev || exempt || updatable
+    // A plugin already quiet forever (`updateExempt`) has nothing left to mute
+    // for one build; a quiet BUILD still needs its way back. And the mute only
+    // appears on a build that is actually reminding — a Host-blocked release
+    // sends no nag, so switching it off would be a dead control.
+    const showSkip = skipped || (skipTarget !== null && !exempt && isUpdateOffer(status))
     // Undo stays on the row ("恢复提醒"); only the dismissal itself lives here.
     const showBootIgnore = bootId !== null && !exempt && !ignoredUpdateSet.has(name) && updatable
     // With an update pending, the action band already offers the same switch
@@ -310,8 +354,11 @@ export function useMarketRender(c: MarketRenderIn) {
           if (id === 'favorite' && favoriteUrl !== undefined) toggleFavorite(favoriteUrl)
           if (id === 'block') toggleBlock(blockToggleName(aliases))
           if (id === 'update-exempt') toggleUpdateExempt(name)
+          if ((id === 'update-skip' || id === 'update-skip-later') && skipTarget !== null) muteUpdate(name, skipTarget, id === 'update-skip-later')
+          if (id === 'update-skip-undo' && skipTarget !== null) unmuteUpdate(name, skipTarget)
           if (id === 'ignore-boot') ignoreUpdateNotices([name])
           if (id === 'host-page') hostPage?.()
+          if (id === 'switch-version' && entry !== undefined) setConfirming(entry)
           if (id === 'remove-declaration' && missing && !uninstallBusy) void doRemoveDeclaration(name)
           if (id === 'uninstall' && !uninstallBusy) setRemoveConfirm(name)
         }}
@@ -335,6 +382,15 @@ export function useMarketRender(c: MarketRenderIn) {
           { id: 'block', label: hidden ? t('blockRemove') : t('blockAdd') },
           ...(showBootIgnore ? [{ id: 'ignore-boot', label: t('ignoreUpdateNotice') }] : []),
           ...(hostPage === null ? [] : [{ id: 'host-page', label: t('openInHostPage') }]),
+          // Before the plugin-level switch: this one is about a single build and
+          // is the smaller of the two choices, and its undo has to be reachable
+          // from where the mute was made.
+          ...(showSkip
+            ? skipped
+              ? [{ id: 'update-skip-undo', label: t('updateSkipUndo') }]
+              : [{ id: 'update-skip', label: t('updateSkipVersion') }, { id: 'update-skip-later', label: t('updateRemindLater') }]
+            : []),
+          ...(switchable ? [{ id: 'switch-version', label: t('switchVersion') }] : []),
           ...(showExempt ? [{ id: 'update-exempt', label: exempt ? t('updateExemptRemove') : t('updateExemptAdd') }] : []),
           { type: 'separator' as const, id: 'uninstall-sep' },
           ...(missing ? [{ id: 'remove-declaration', label: t('removeDeclaration'), danger: true, disabled: uninstallBusy }] : []),

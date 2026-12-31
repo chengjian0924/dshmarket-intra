@@ -2,12 +2,14 @@
  * The modals, panels and toasts the Market section opens on top of its tabs.
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button, Input, Modal, Toast, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import css from './Market.module.css'
 import { IconCheckOutline16, IconChevronUpOutline14, IconCodeOutline16, IconWarningOutline16 } from './icons.ts'
 import { SearchInput } from './SearchInput.tsx'
-import { installCommandFor, isInstalled, localizeBilingual, looksTerminal, pluginCategories, pluginName } from './market-data.ts'
+import { VersionPicker } from './VersionPicker.tsx'
+import { installCommandFor, isInstalled, localizeBilingual, looksTerminal, matchInstalledName, pluginCategories, pluginName } from './market-data.ts'
+import { canSwitchInstalledVersion, releaseFromSpec, switchDirection } from './market-switch-version.ts'
 import { RecoveryPanel } from './RecoveryPanel.tsx'
 import { PinnedNote, SourceTag } from './SourceParts.tsx'
 import { CommentsModal } from './CommentsModal.tsx'
@@ -40,8 +42,9 @@ type MarketDialogsCtx = { props: MarketSectionProps }
     'exportIncludeConfig' | 'exportOpen' | 'exportSelection' | 'exportState' | 'exportToastDone' |
     'favoriteError' | 'favoriteErrorDone' | 'findingCompat' | 'gistBusy' | 'groups' |
     'hostCompatHeld' | 'hostCompatHeldHours' | 'hostCompatWindowHours' | 'hostIncompatible' |
-    'installed' | 'lang' | 'lightbox' | 'migrationConfirm' | 'notesFor' | 'notesState' |
+    'installError' | 'installed' | 'lang' | 'lightbox' | 'migrationConfirm' | 'notesFor' | 'notesState' |
     'openLightbox' | 'openPluginUnavailable' | 'openPluginUnavailableDone' | 'pendingBackup' | 'profileName' | 'recovery' | 'recoveryBusy' | 'recoveryKeep' |
+    'records' |
     'recoveryOpen' | 'removeConfirm' | 'removingName' | 'renamingGroup' | 'renamingValue' |
     'restoreBlocked' | 'restoreConfirm' | 'restoreConfirmOpen' | 'setAddPanel' | 'setAddQuery' |
     'setAddSelected' | 'setAgentsConfirm' | 'setCmdOpen' | 'setCommentsFor' | 'setCompatRetry' |
@@ -51,7 +54,8 @@ type MarketDialogsCtx = { props: MarketSectionProps }
     'setRestoreBlocked' | 'setRestoreConfirm' | 'setRestoreConfirmOpen' | 'setThemePanel' |
     'setThemePick' | 'showTop' | 't' | 'themePanel' | 'themePick' | 'toggled' | 'toggledDone' |
     'uiLocale' | 'updateExemptError' | 'updateExemptErrorDone' | 'updateExemptNotice' |
-    'updateExemptNoticeDone' | 'updateNotes' | 'updatingName'>
+    'updateExemptNoticeDone' | 'updateNotes' | 'updatedNames' | 'updates' | 'updatingName' |
+    'installError' | 'records'>
   & Pick<MarketSyncCtx, 'catalogInstalled' | 'effectiveDisabledSet' | 'scrollToTop'>
   & Pick<MarketInstallCtx, 'doInstall'>
   & Pick<MarketOperationsCtx,
@@ -74,7 +78,8 @@ export function MarketDialogs({ c }: { c: MarketDialogsCtx }) {
     exportOptions, exportSelection, exportState, exportToastDone, favoriteError, favoriteErrorDone,
     findingCompat, gistBusy, groups, hostCompatHeld, hostCompatHeldHours, hostCompatWindowHours,
     hostIncompatible, installed, installedThemeNames, labelledCheckbox, lang, lightbox,
-    migrationConfirm, notesFor, notesState, openLightbox, openPluginUnavailable, openPluginUnavailableDone, pendingBackup, profileName, recovery,
+    installError, migrationConfirm, notesFor, notesState, openLightbox, openPluginUnavailable,
+    openPluginUnavailableDone, pendingBackup, profileName, recovery, records,
     recoveryBusy, recoveryKeep, recoveryOpen, removeConfirm, removingName, renamingGroup,
     renamingValue, replacementOf, restoreBlocked, restoreConfirm, restoreConfirmOpen, runGist,
     scrollToTop, setAddPanel, setAddQuery, setAddSelected, setAgentsConfirm, setCmdOpen,
@@ -83,13 +88,34 @@ export function MarketDialogs({ c }: { c: MarketDialogsCtx }) {
     setRecoveryOpen, setRemoveConfirm, setRenamingGroup, setRenamingValue, setRestoreBlocked,
     setRestoreConfirm, setRestoreConfirmOpen, setThemePanel, setThemePick, showTop, specKind, t,
     themePanel, themePick, toggled, toggledDone, uiLocale, ungroupedNames, updateExemptError,
-    updateExemptErrorDone, updateExemptNotice, updateExemptNoticeDone, updateNotes, updatingName,
+    updateExemptErrorDone, updateExemptNotice, updateExemptNoticeDone, updateNotes, updatedNames,
+    updates, updatingName,
   } = c
   const [installVersion, setInstallVersion] = useState('')
   const [versionOpen, setVersionOpen] = useState(false)
+  // --- switching an installed plugin to another release --------------------
+  /** The picked release, and whether the section is up at all. */
+  const [switchPick, setSwitchPick] = useState('')
+  const [switchOpen, setSwitchOpen] = useState(false)
+  /** Bumped when a switch settles without landing: the list the user chose from
+   *  has just been proved out of date, so it is re-read instead of re-used. */
+  const [switchListNonce, setSwitchListNonce] = useState(0)
+  /** Settled, verified target — the one thing that earns the success toast. */
+  const [switchDone, setSwitchDone] = useState<string | null>(null)
+  /** What the switch ended with, said inside this dialog. The host's own
+   *  sentence when it wrote one; a plain "nothing changed" when it only
+   *  logged to the Tasks panel. Cleared as soon as a new version is picked. */
+  const [switchSaid, setSwitchSaid] = useState<string | null>(null)
+  const switchPending = useRef<{ key: string; target: string } | null>(null)
+  const switchBaseline = useRef(0)
   useEffect(() => {
     setInstallVersion('')
     setVersionOpen(false)
+    setSwitchPick('')
+    setSwitchOpen(false)
+    setSwitchDone(null)
+    setSwitchSaid(null)
+    switchPending.current = null
   }, [confirming])
   const categoryNames = (data ?? catalogPreview)?.categories
   // The card title opens this same dialog as a detail view. For a plugin that
@@ -100,6 +126,90 @@ export function MarketDialogs({ c }: { c: MarketDialogsCtx }) {
   const canChooseVersion = !confirmingInstalled && !!confirming?.npm
     && confirming.source === undefined && confirming.pinned === undefined
   const requestedVersion = canChooseVersion ? installVersion.trim() : ''
+  // The release list is asked of the registry for this package name alone.
+  // Parenthesised because `canChooseVersion` is a boolean: it does not narrow
+  // `confirming` for the compiler.
+  const versionNpmName = canChooseVersion ? (confirming?.npm ?? '') : ''
+  /**
+   * The profile key, not the catalog's display name: `update` takes what the
+   * profile calls the package, and a multi-plugin repository writes that name
+   * as `dsh-web#packages/dsh-web-all` in the catalog.
+   */
+  const switchKey = confirming !== null && confirmingInstalled
+    ? matchInstalledName(confirming, installed, repoIdentities, data?.plugins, repoHints)
+    : null
+  const switchSpec = switchKey === null ? undefined : installed[switchKey]
+  const switchStatus = switchKey === null ? undefined : updates[switchKey]
+  // The update check is the authority on what is installed; a plugin whose
+  // check has not run yet falls back to the bound the spec itself carries.
+  const switchCurrent = switchStatus?.current ?? releaseFromSpec(switchSpec)
+  const switchNpmName = confirming?.npm ?? switchKey ?? ''
+  const canSwitchVersion = confirmingInstalled && switchKey !== null
+    && canSwitchInstalledVersion({
+      spec: switchSpec,
+      kind: switchStatus?.kind,
+      npmName: switchNpmName,
+      pinned: confirming?.pinned !== undefined,
+    })
+  const switchTarget = switchPick.trim()
+  const switchWay = switchDirection(switchTarget, switchCurrent)
+  const canSubmitSwitch = switchKey !== null && switchTarget !== '' && switchWay !== 'same'
+  /** A button that cannot be used says why by staying plain, not by naming a
+   *  version the box has not got yet. */
+  const switchConfirmLabel = switchWay === 'down' && canSubmitSwitch
+    ? t('switchVersionDowngradeConfirm').replace('{0}', switchTarget)
+    : canSubmitSwitch
+      ? t('switchVersionConfirm').replace('{0}', switchTarget)
+      : t('confirm')
+  /**
+   * One request, one pipeline: `doUpdate` owns the row, the busy marker, the
+   * restart banner, the stale-target refusal and the re-read. The nine
+   * positional flags before `allowDowngrade` are the update flow's own, so they
+   * stay at their defaults — a switch is an update that names its target.
+   */
+  const submitSwitchVersion = () => {
+    if (switchKey === null || !canSubmitSwitch || updatingName !== null) return
+    setSwitchSaid(null)
+    switchBaseline.current = updatedNames.length
+    switchPending.current = { key: switchKey, target: switchTarget }
+    void (switchWay === 'down'
+      ? doUpdate(switchKey, false, false, switchTarget, false, undefined, false, null, true)
+      : doUpdate(switchKey, false, false, switchTarget))
+  }
+  /**
+   * Success is proved from the pipeline's own record, not from the click: the
+   * name is appended to `updatedNames` only by a response that landed.
+   *
+   * A refusal must not be silent here. The banner `doUpdate` writes goes to the
+   * page head, which this dialog covers — a user who pressed a button and sees
+   * nothing move has no way to know the host answered at all. So the settled
+   * failure repeats itself inside the section, in the host's own words when it
+   * wrote them (a stale target, a lost agent barrier), and as a plain "nothing
+   * changed" when it only logged the outcome to the Tasks panel.
+   *
+   * A request that has *not* settled says nothing. Agent-drain hands a switch
+   * back as a queued row, and calling that "didn't switch" would be a lie told
+   * about work that is still running.
+   */
+  useEffect(() => {
+    const pending = switchPending.current
+    if (pending === null || updatingName !== null) return
+    switchPending.current = null
+    const landed = updatedNames.length > switchBaseline.current
+      && updatedNames[updatedNames.length - 1] === pending.key
+    if (landed) {
+      setSwitchDone(pending.target)
+      setSwitchOpen(false)
+      setSwitchPick('')
+      setSwitchSaid(null)
+    } else {
+      const stillRunning = records.some(record => record.kind === 'update'
+        && record.name === pending.key
+        && (record.state === 'queued' || record.state === 'running' || record.state === 'input'))
+      if (!stillRunning) setSwitchSaid(installError ?? t('switchVersionFailed'))
+      setSwitchListNonce(nonce => nonce + 1)
+    }
+  }, [updatingName, updatedNames, installError, records, t])
   return (
     <>
       {showTop && (
@@ -262,7 +372,27 @@ export function MarketDialogs({ c }: { c: MarketDialogsCtx }) {
           footer={(
             <>
               {confirmingInstalled
-                ? <Button variant="ghost" onClick={() => setConfirming(null)}>{t('detailClose')}</Button>
+                ? (
+                    <>
+                      {/* The row outside only offers the one direction the update
+                          check found. Sitting on a release that works, and moving
+                          back to one, are choices this dialog can make — so the
+                          entry belongs here, beside Close, not on the card. */}
+                      {canSwitchVersion && !switchOpen && (
+                        <Button variant="ghost" disabled={updatingName !== null} onClick={() => setSwitchOpen(true)}>
+                          {t('switchVersion')}
+                        </Button>
+                      )}
+                      <Button variant="ghost" onClick={() => setConfirming(null)}>{t('detailClose')}</Button>
+                      {switchOpen && (
+                        <Button
+                          variant="primary"
+                          disabled={!canSubmitSwitch || updatingName !== null}
+                          onClick={submitSwitchVersion}
+                        >{switchConfirmLabel}</Button>
+                      )}
+                    </>
+                  )
                 : (
                     <>
                       <Button variant="ghost" onClick={() => setConfirming(null)}>{t('cancel')}</Button>
@@ -315,6 +445,58 @@ export function MarketDialogs({ c }: { c: MarketDialogsCtx }) {
               fold rows sat in the same block as the blurb (#739). */}
           <div className={css.confirmFold}>
           {capabilityDetail(confirming)}
+          {confirmingInstalled && switchOpen && (
+            <ConfirmFold
+              icon={<IconCodeOutline16 size={16} />}
+              title={t('switchVersionTitle')}
+              // Opened by the button that names it, and closed the same way: a
+              // fold that collapses on its own would hide the choice mid-keystroke.
+              open
+              onToggle={() => {
+                setSwitchOpen(false)
+                setSwitchSaid(null)
+              }}
+            >
+              {switchNpmName === '' ? (
+                <p className={css.versionNotice}>{t('switchVersionUnavailable')}</p>
+              ) : (
+                <>
+                  <p className={css.switchPickLabel}>{t('switchVersionPick')}</p>
+                  {/* Remounted when a switch fails: the list it chose from has
+                      just proved stale, and `find-compatible` is a cache per
+                      mount by design. */}
+                  <VersionPicker
+                    key={switchListNonce}
+                    npmName={switchNpmName}
+                    value={switchPick}
+                    onChange={value => {
+                      setSwitchPick(value)
+                      // A new choice makes the last answer stale, and brings the
+                      // downgrade caution back for whatever is picked now.
+                      setSwitchSaid(null)
+                    }}
+                    active
+                    defaultOpen
+                    currentVersion={switchCurrent ?? undefined}
+                    t={t}
+                    ariaLabel={t('installVersion')}
+                    placeholder={t('installVersionHint')}
+                  />
+                  {switchSaid !== null && (
+                    <p className={`${css.versionNotice} ${css.versionNoticeWarn}`}>{switchSaid}</p>
+                  )}
+                  {switchWay === 'same' && <p className={css.versionNotice}>{t('switchVersionSame')}</p>}
+                  {switchWay === 'down' && switchSaid === null && (
+                    <p className={`${css.versionNotice} ${css.versionNoticeWarn}`}>
+                      {t('switchVersionDowngrade')
+                        .replace('{0}', switchTarget)
+                        .replace('{1}', switchCurrent ?? '')}
+                    </p>
+                  )}
+                </>
+              )}
+            </ConfirmFold>
+          )}
           {canChooseVersion && (
             <ConfirmFold
               icon={<IconCodeOutline16 size={16} />}
@@ -323,11 +505,14 @@ export function MarketDialogs({ c }: { c: MarketDialogsCtx }) {
               open={versionOpen}
               onToggle={() => setVersionOpen(open => !open)}
             >
-              <Input
-                aria-label={t('installVersion')}
+              <VersionPicker
+                npmName={versionNpmName}
                 value={installVersion}
+                onChange={setInstallVersion}
+                active={versionOpen}
+                t={t}
+                ariaLabel={t('installVersion')}
                 placeholder={t('installVersionHint')}
-                onChange={e => setInstallVersion(e.target.value)}
               />
             </ConfirmFold>
           )}
@@ -768,6 +953,16 @@ export function MarketDialogs({ c }: { c: MarketDialogsCtx }) {
           text={toggled.name + ' ' + t(toggled.enabled ? 'toastToggledOn' : 'toastToggledOff')}
           icon={toggled.enabled ? <IconCheckOutline16 size={14} /> : <IconWarningOutline16 size={14} />}
           onDone={toggledDone}
+        />
+      )}
+      {/* Held until the request settled with proof it landed, so this is the
+          only place the switch speaks for itself — every failure is said by the
+          update pipeline's banner instead. */}
+      {switchDone !== null && (
+        <Toast
+          text={t('switchVersionDone').replace('{0}', switchDone)}
+          icon={<IconCheckOutline16 size={14} />}
+          onDone={() => setSwitchDone(null)}
         />
       )}
     </>

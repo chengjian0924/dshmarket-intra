@@ -13,6 +13,7 @@ import {
   type RegistryPlugin,
 } from './market-data.ts'
 import { backupDependencies, isPluginUpdatable } from './market-helpers.ts'
+import { skippedUpdateNames } from './update-notifications.ts'
 import { IGNORED_UPDATES_SESSION_KEY, WEBDAV_STORAGE_KEY } from './market-constants.ts'
 import type { MarketStateCtx } from './market-state.tsx'
 import type { MarketInstallCtx } from './market-install.ts'
@@ -25,7 +26,7 @@ type MarketGroupsBackupIn = { props: MarketSectionProps }
     'activations' | 'addPanel' | 'addSelected' | 'autoBackup' | 'bootId' | 'busyUrl' | 'data' |
     'drainingRef' | 'exportIncludeConfig' | 'exportSelection' | 'gistId' | 'gistMode' | 'gistToken' |
     'groups' | 'ignoredUpdateNames' | 'installed' | 'installedBundles' | 'lang' | 'loadedDisabled' |
-    'newGroupName' | 'nextRecordId' | 'pendingBackup' | 'profileBlockRef' | 'records' |
+    'newGroupName' | 'nextRecordId' | 'notificationSnapshot' | 'pendingBackup' | 'profileBlockRef' | 'records' |
     'refreshInstalled' | 'rememberPassword' | 'removingName' | 'renamingValue' | 'restartHoldRef' |
     'setActivations' | 'setAddPanel' | 'setAddQuery' | 'setAddSelected' | 'setAgentsConfirm' |
     'setAssignFor' | 'setBackupBusy' | 'setBackupMessage' | 'setBackupRestored' |
@@ -52,6 +53,7 @@ export function useMarketGroupsBackup(c: MarketGroupsBackupIn) {
     clearPendingRefresh, data, doInstall, doUninstall, doUpdate, drainingRef, effectiveDisabledSet,
     exportIncludeConfig, exportSelection, gistId, gistMode, gistToken, groups, ignoredUpdateNames,
     installed, installedBlocked, installedBundles, lang, loadedDisabled, newGroupName, nextRecordId,
+    notificationSnapshot,
     pendingBackup, profileBlockRef, readMarketStatus, records, refreshInstalled, rememberPassword,
     removingName, renamingValue, restartHoldRef, restoreDrainMarkers, setActivations, setAddPanel,
     setAddQuery, setAddSelected, setAgentsConfirm, setAssignFor, setBackupBusy, setBackupMessage,
@@ -469,10 +471,14 @@ export function useMarketGroupsBackup(c: MarketGroupsBackupIn) {
   const batchUpdatableNames = updatableNames.filter(name => updates[name]?.restoreRequired !== true)
   const ignoredUpdateSet = useMemo(() => new Set(ignoredUpdateNames), [ignoredUpdateNames])
   // Session dismissals die with the boot. The saved list does not. Reminders
-  // read the union; the row still shows that an update exists (#728).
+  // read the union; the row still shows that an update exists (#728). A muted
+  // BUILD joins it for the same reason "Update all" would otherwise do the one
+  // thing the user just said no to — while `updatableNames` above stays
+  // unmuted, so the row keeps its own button and the no is only honoured where
+  // it was asked: this release, not this plugin.
   const quietUpdateSet = useMemo(
-    () => new Set([...ignoredUpdateNames, ...updateExemptNames]),
-    [ignoredUpdateNames, updateExemptNames],
+    () => new Set([...ignoredUpdateNames, ...updateExemptNames, ...skippedUpdateNames(notificationSnapshot)]),
+    [ignoredUpdateNames, updateExemptNames, notificationSnapshot],
   )
   const reminderUpdatableNames = updatableNames.filter(name => !quietUpdateSet.has(name) && !installedBlocked(name))
   const reminderBatchUpdatableNames = batchUpdatableNames.filter(name => !quietUpdateSet.has(name) && !installedBlocked(name))

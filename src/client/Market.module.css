@@ -1711,3 +1711,48 @@ button.tag:hover{border-color:var(--dsw-alias-label-secondary,#5c6570);color:var
   .searchClear:active,.lightboxNav:active{transform:translateY(-50%)}
   .barWave{width:100%;transform:none;animation:dshmPlugFade 1.5s ease-in-out infinite}
 }
+/* ── Version picker: choose-version field = text box + scrollable release list ──
+   The popup is anchored to the field, so the wrapper is the only thing that can
+   reposition it; everything else hangs off that. Colors are host aliases rather
+   than literals because the popup sits inside the gray confirm panel: layer-1 is
+   the one token that reads as "floating surface" on both themes. */
+.versionPicker{position:relative;display:flex;align-items:center;min-width:0}
+.versionField{flex:1 1 auto;min-width:0}
+.versionField input{padding-right:30px}
+.versionToggle{position:absolute;right:5px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--dsw-alias-label-tertiary,#8b93a1);cursor:pointer}
+.versionToggle:hover{color:var(--dsw-alias-label-secondary,#6b7280);background:var(--dsw-alias-interactive-bg-hover,#0000000a)}
+.versionToggle:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4176e6);outline-offset:1px}
+.versionChevron{transition:transform var(--dshm-dur-instant) var(--dshm-ease-std)}
+.versionChevronOn{transform:rotate(180deg)}
+.versionPopup{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:20;display:flex;flex-direction:column;border:1px solid var(--dsw-alias-border-l3,#d9dde3);border-radius:8px;background:var(--dsw-alias-bg-layer-1,#fff);box-shadow:var(--dsw-shadow-lv1,0 4px 12px rgba(31,35,40,.08));overflow:hidden;animation:dshmFadeIn var(--dshm-dur-fast) var(--dshm-ease-out)}
+/* Conditions on the whole list, not per row: the row count changes as the box
+   is typed in, the notice block above it must not jitter. */
+.versionNotices{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-bottom:1px solid var(--dsw-alias-border-l2,#e5e7eb);background:var(--dsw-alias-bg-layer-2,#f7f8fa)}
+.versionNotice{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary,#6b7280)}
+/* A consequence the user is about to accept, not an alarm: the same small line
+   the picker already uses for its conditions, only in the warning ink — no
+   block, no border, no icon. `state-warn-primary` is this file's token for
+   "read this before you continue" (see `.warnLine`), and it re-solves to a
+   lighter amber on the dark theme by itself. */
+.versionNoticeWarn{color:var(--dsw-alias-state-warn-primary,#b45309)}
+/* The one field label in the switch section, styled like every other label
+   above a control here (see `.installCautionLabel`): it names what the box
+   below is for, so it must not read as another notice from the picker. */
+.switchPickLabel{margin:8px 0 6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#6b7280)}
+/* Fixed height so the dialog does not grow when the list opens; contain so a
+   fully-scrolled list cannot pull the dialog behind it. */
+.versionList{display:flex;flex-direction:column;gap:2px;padding:4px;max-height:min(240px,40vh);overflow-y:auto;overscroll-behavior:contain}
+.versionOption{display:flex;align-items:center;gap:8px;box-sizing:border-box;width:100%;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary,#1f2328);font:inherit;font-size:12px;text-align:left;cursor:pointer}
+.versionOption:hover,.versionOptionOn{background:var(--dsw-alias-interactive-bg-hover,#0000000a)}
+.versionOptionSel{font-weight:600}
+.versionOptionName{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--ds-font-family-code,ui-monospace,Menlo,Consolas,monospace)}
+.versionOptionFlag{display:inline-flex;align-items:center;height:16px;padding:0 5px;border-radius:4px;font-size:10px;font-weight:600;white-space:nowrap;flex:none;color:var(--dsw-alias-state-business-primary,#0b7285);background:rgba(18,163,196,.12)}
+.versionOptionDate{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary,#8b93a1);font-variant-numeric:tabular-nums}
+.versionOptionTick{flex:none;color:var(--dsw-alias-brand-primary,#4f6ef7)}
+.versionStatus{margin:0;padding:8px 10px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.versionStatusBox{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.versionStatusError{flex:1 1 auto;min-width:0;margin:0;color:var(--dsw-alias-state-error-primary,#dc2626);font-size:12px;line-height:18px}
+@media (prefers-reduced-motion: reduce){
+  .versionPopup{animation:none}
+  .versionChevron,.versionToggle{transition:none}
+}

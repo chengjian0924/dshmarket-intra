@@ -231,7 +231,10 @@ export function useMarketOperations(c: MarketOperationsIn) {
       .catch(() => {})
   }, [])
 
-  const doUpdate = useCallback((name: string, force = false, restore = false, compatVersion?: string, confirmAgentsRunning = false, eligibleVersion?: string, preferReject = false, selectedCompatibleVersion?: string | null): Promise<{ missingPlugins: string[] } | void> => {
+  // `allowDowngrade` is the "换版本" entry's confirmation that the chosen release
+  // is OLDER than what is installed; the route refuses that on its own unless the
+  // flag arrives with an explicit `compatVersion` (src/routes.ts, #64).
+  const doUpdate = useCallback((name: string, force = false, restore = false, compatVersion?: string, confirmAgentsRunning = false, eligibleVersion?: string, preferReject = false, selectedCompatibleVersion?: string | null, allowDowngrade = false): Promise<{ missingPlugins: string[] } | void> => {
     const status = updates[name]
     const automatic = compatVersion === undefined && !force && !restore
     // Automatic offers use a distinct stored target from the manual dialog
@@ -286,6 +289,7 @@ export function useMarketOperations(c: MarketOperationsIn) {
         ...(exactVersion !== undefined ? { compatVersion: exactVersion } : {}),
         ...(expectedVersion !== undefined ? { eligibleVersion: expectedVersion } : {}),
         ...(confirmAgentsRunning ? { confirmAgentsRunning: true } : {}),
+        ...(allowDowngrade ? { allowDowngrade: true } : {}),
         // `restore` is deliberately outside drain mode: a local-development
         // restore keeps its current wait/cancel guidance.
         ...(!restore && statusRef.current.agentDrain && !preferReject ? { busyPolicy: 'drain' } : {}),

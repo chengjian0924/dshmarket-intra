@@ -2,13 +2,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createUpdateNotificationsStore, ignoredUpdatesForBoot, notificationNames, unseenNotificationNames,
+  clearUpdateSkip, isUpdateOffer, isUpdateSkipped, skipUpdateVersion, updateSkipFor,
 } from '../../src/client/update-notifications.ts'
 import type { UpdateNotificationSnapshot } from '../../src/client/update-notifications.ts'
 import type { UpdateStatus } from '../../src/updates.ts'
 
 const snapshot = (patch: Partial<UpdateNotificationSnapshot> = {}): UpdateNotificationSnapshot => ({
   enabled: true, intervalHours: 6, checking: false, checkedAt: 100, lastSuccessAt: 100, nextCheckAt: 200,
-  stale: false, error: null, boot: 'host-1', updates: {}, updateExempt: [], disabled: [], blocked: [], ...patch,
+  stale: false, error: null, boot: 'host-1', updates: {}, updateExempt: [], updateSkips: [], disabled: [], blocked: [], ...patch,
 })
 const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status })
 const release = (patch: Partial<UpdateStatus> = {}): UpdateStatus => ({
@@ -327,5 +328,102 @@ describe('unread plugin update notifications', () => {
     store.acknowledge(data)
     expect(changed).toHaveBeenCalledTimes(1)
     expect(unseenNotificationNames({ ...data, updates: { alpha: release({ latest: '3.0.0' }) } })).toEqual(['alpha'])
+  })
+})
+
+const mute = (name: string, version: string, until: number | null = null) => ({ name, version, until })
+
+describe('per-version update mutes', () => {
+  const offered = (version: string) => ({ alpha: release({ compatibleVersion: version }) })
+
+  it('mutes the release the user skipped and announces a newer one on its own', () => {
+    expect(notificationNames(snapshot({ updates: offered('1.1.0'), updateSkips: [mute('alpha', '1.1.0')] }))).toEqual([])
+    // A newer build is a different decision: the mute named 1.1.0, not "never".
+    expect(notificationNames(snapshot({ updates: offered('1.2.0'), updateSkips: [mute('alpha', '1.1.0')] }))).toEqual(['alpha'])
+  })
+
+  it('keeps a dated mute quiet until its deadline and drops it after', () => {
+    const now = 1_700_000_000_000
+    vi.useFakeTimers()
+    vi.setSystemTime(now)
+    expect(notificationNames(snapshot({ updates: offered('1.1.0'), updateSkips: [mute('alpha', '1.1.0', now + 86_400_000)] }))).toEqual([])
+    expect(notificationNames(snapshot({ updates: offered('1.1.0'), updateSkips: [mute('alpha', '1.1.0', now - 1)] }))).toEqual(['alpha'])
+  })
+
+  it('matches a mute to one plugin and one version, and needs a build to match', () => {
+    const data = snapshot({ updates: offered('1.1.0'), updateSkips: [mute('beta', '1.1.0'), mute('alpha', '1.0.0')] })
+    expect(updateSkipFor(data, 'alpha', '1.1.0')).toBeNull()
+    expect(isUpdateSkipped(data, 'alpha')).toBe(false)
+    // No offered version means nothing was skipped: the reminder stays visible.
+    expect(isUpdateSkipped({ ...data, updates: { alpha: release({ compatibleVersion: null, latest: null, updateAvailable: false }) } }, 'alpha')).toBe(false)
+    expect(updateSkipFor(snapshot({ updateSkips: [mute('beta', '1.1.0')] }), 'beta', '1.1.0')?.until).toBeNull()
+  })
+
+  it('drops unusable mute entries without losing the snapshot they came with', async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce(response({ ...snapshot(), updateSkips: null }))
+      .mockResolvedValueOnce(response({
+        ...snapshot(),
+        updateSkips: [{ name: 'beta', version: '1.0.0', until: 'soon' }, { name: '', version: '9.0.0', until: null },
+          { name: 'beta', version: '1.0.0', until: null }, 'not-an-entry', null,
+          { name: 'gamma', version: '2.0.0', until: 1 }, { name: 'beta', version: '1.0.0', until: null }],
+      }))
+    const store = createUpdateNotificationsStore(request)
+    await store.refresh()
+    expect(store.getSnapshot().updateSkips).toEqual([])
+    await store.refresh()
+    // Bad shapes, an empty name, an expired deadline and a duplicate all go;
+    // the update list they travelled with survives.
+    expect(store.getSnapshot().updateSkips).toEqual([{ name: 'beta', version: '1.0.0', until: null }])
+    expect(store.getSnapshot().readFailed).toBe(false)
+    expect(store.getSnapshot().updates).toEqual({})
+  })
+
+  it('posts the mute, the delay and the undo the host route expects', async () => {
+    const request = vi.fn().mockImplementation((path: string, init?: RequestInit) => Promise.resolve(
+      String(init?.method) === 'POST' ? response({ ok: true, updateSkips: [] }) : response(snapshot())))
+    vi.stubGlobal('fetch', request)
+    try {
+      await expect(skipUpdateVersion('alpha', '1.1.0', null)).resolves.toEqual({ ok: true })
+      expect(request.mock.calls[0]).toEqual(['/dsh-market/update-skip',
+        expect.objectContaining({ method: 'POST', body: JSON.stringify({ name: 'alpha', version: '1.1.0' }) })])
+      await expect(skipUpdateVersion('alpha', '1.1.0', 7)).resolves.toEqual({ ok: true })
+      expect(request.mock.calls[2][1]).toEqual(expect.objectContaining({ body: JSON.stringify({ name: 'alpha', version: '1.1.0', days: 7 }) }))
+      await expect(clearUpdateSkip('alpha', '1.1.0')).resolves.toEqual({ ok: true })
+      expect(request.mock.calls[4][1]).toEqual(expect.objectContaining({ body: JSON.stringify({ name: 'alpha', version: '1.1.0', action: 'clear' }) }))
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('reports the host answer instead of claiming a mute that never landed', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ ok: false, error: 'The registry is offline.' })))
+    try {
+      await expect(skipUpdateVersion('alpha', '1.1.0', 7)).resolves.toEqual({ ok: false, error: 'The registry is offline.' })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+    try {
+      await expect(clearUpdateSkip('alpha', '1.1.0')).resolves.toEqual({ ok: false, error: null })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('which releases are worth offering a mute for', () => {
+  // The card menu and the review list both gate on this: a release that sends no
+  // reminder has nothing to silence, and a switch that quiets nothing teaches the
+  // user to ignore switches.
+  it.each([
+    ['an update the market can apply', release(), true],
+    ['a release the Host holds back', release({ updateAvailable: false }), false],
+    ['a package this market does not manage', release({ notAPlugin: true }), false],
+    ['a host-owned release', release({ kind: 'generation', updateAvailable: false, latest: '3.0.0' }), true],
+    ['a host-owned package with no release feed', release({ kind: 'generation', updateAvailable: false, latest: null }), false],
+    ['a plugin with no status at all', undefined, false],
+  ])('%s', (_label, status, expected) => {
+    expect(isUpdateOffer(status)).toBe(expected)
   })
 })

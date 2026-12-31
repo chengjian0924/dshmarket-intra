@@ -3,14 +3,22 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { UpdateNotificationsPanel } from '../../src/client/UpdateNotificationsPanel.tsx'
 import { en, zh, ja } from '../../src/client/locales.ts'
+import { UPDATE_REMIND_LATER_DAYS } from '../../src/client/update-notifications.ts'
 import type { UpdateNotificationSnapshot } from '../../src/client/update-notifications.ts'
 
 const t = (key: string): string => (en as Record<string, string>)[key] ?? key
 const snapshot = (overrides: Partial<UpdateNotificationSnapshot> = {}): UpdateNotificationSnapshot => ({
   enabled: true, intervalHours: 6, checking: false, checkedAt: 1000, lastSuccessAt: 1000,
   nextCheckAt: 1_801_000, stale: false, error: null, boot: 'boot',
-  updates: {}, updateExempt: [], disabled: [], blocked: [], ...overrides,
+  updates: {}, updateExempt: [], updateSkips: [], disabled: [], blocked: [], ...overrides,
 })
+const jsonResponse = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status })
+/** An ordinary npm update whose offered release is the compatible 1.1.0, not the raw 2.0.0. */
+const updatable = { kind: 'npm', version: '1.0.0', current: '1.0.0', latest: '2.0.0', compatibleVersion: '1.1.0', updateAvailable: true }
+/** The mute POST answers itself; every other call is the snapshot read. */
+const muteRequest = (result: unknown, snapshotValue: UpdateNotificationSnapshot) => vi.fn()
+  .mockImplementation((path: string, init?: RequestInit) => Promise.resolve(
+    String(init?.method) === 'POST' ? jsonResponse(result) : jsonResponse(snapshotValue)))
 afterEach(() => { cleanup(); sessionStorage.clear() })
 
 describe('shared update review', () => {
@@ -169,5 +177,86 @@ describe('shared update review', () => {
     await screen.findByText(en.updateChecksFailed)
     expect(onEnabled).toHaveBeenCalledWith(false)
     expect((screen.getByRole('checkbox', { name: en.updateChecksAutomatic }) as HTMLInputElement).checked).toBe(true)
+  })
+})
+
+describe('muting one release in the shared review', () => {
+  const renderPanel = (snapshotValue: UpdateNotificationSnapshot) => render(<UpdateNotificationsPanel
+    t={t} busy={false} onUpdate={vi.fn()} onCheck={vi.fn()} onEnabled={vi.fn()} onIntervalHours={vi.fn()}
+    snapshot={snapshotValue} />)
+
+  it('drops the muted release from the reminders and leaves its way back on this page', async () => {
+    const data = snapshot({
+      updates: { alpha: updatable, beta: updatable },
+      updateSkips: [{ name: 'alpha', version: '1.1.0', until: null }],
+    })
+    const request = muteRequest({ ok: true }, data)
+    vi.stubGlobal('fetch', request)
+    try {
+      renderPanel(data)
+      fireEvent.click(screen.getByText(en.updateChecksTitle))
+      // The count is the reminders, not the muted rows: one answer, not two.
+      expect(screen.getByText(en.updateChecksFound.replace('{0}', '1'))).toBeTruthy()
+      const muted = screen.getByText('alpha').closest('li')!
+      expect(within(muted).queryByRole('button', { name: en.update })).toBeNull()
+      expect(within(muted).getByText(en.updateSkipMark.replace('{0}', '1.1.0'))).toBeTruthy()
+      fireEvent.click(within(muted).getByRole('button', { name: en.updateSkipUndo }))
+      await waitFor(() => expect(request.mock.calls[0][1]).toEqual(
+        expect.objectContaining({ method: 'POST', body: JSON.stringify({ name: 'alpha', version: '1.1.0', action: 'clear' }) })))
+      await waitFor(() => expect(screen.getByText(en.updateSkipUndoDone)).toBeTruthy())
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('asks whether this build can wait, and mutes the release it is offering', async () => {
+    const data = snapshot({ updates: { alpha: updatable } })
+    const request = muteRequest({ ok: true }, data)
+    vi.stubGlobal('fetch', request)
+    try {
+      renderPanel(data)
+      fireEvent.click(screen.getByText(en.updateChecksTitle))
+      const row = screen.getByText('alpha').closest('li')!
+      fireEvent.click(within(row).getByRole('button', { name: en.groupMore }))
+      fireEvent.click(await screen.findByRole('menuitem', { name: en.updateRemindLater }))
+      await waitFor(() => expect(request).toHaveBeenCalledWith('/dsh-market/update-skip', expect.objectContaining({
+        method: 'POST', body: JSON.stringify({ name: 'alpha', version: '1.1.0', days: UPDATE_REMIND_LATER_DAYS }),
+      })))
+      await waitFor(() => expect(screen.getByText(en.updateRemindLaterDone.replace('{0}', String(UPDATE_REMIND_LATER_DAYS)))).toBeTruthy())
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('says the mute did not land instead of pretending it did', async () => {
+    vi.stubGlobal('fetch', muteRequest({ ok: false, error: 'The registry is offline.' }, snapshot()))
+    try {
+      renderPanel(snapshot({ updates: { alpha: updatable } }))
+      fireEvent.click(screen.getByText(en.updateChecksTitle))
+      const row = screen.getByText('alpha').closest('li')!
+      fireEvent.click(within(row).getByRole('button', { name: en.groupMore }))
+      fireEvent.click(await screen.findByRole('menuitem', { name: en.updateSkipVersion }))
+      await waitFor(() => expect(screen.getByText('The registry is offline.')).toBeTruthy())
+      expect(screen.queryByText(en.updateSkipVersionDone.replace('{0}', '1.1.0'))).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it.each([en, zh, ja])('keeps both mute choices worded in this locale', async locale => {
+    vi.stubGlobal('fetch', muteRequest({ ok: true }, snapshot()))
+    try {
+      render(<UpdateNotificationsPanel t={key => (locale as Record<string, string>)[key] ?? key} busy={false}
+        onUpdate={vi.fn()} onCheck={vi.fn()} onEnabled={vi.fn()} onIntervalHours={vi.fn()}
+        snapshot={snapshot({ updates: { alpha: updatable } })} />)
+      fireEvent.click(screen.getByText(locale.updateChecksTitle))
+      const row = screen.getByText('alpha').closest('li')!
+      fireEvent.click(within(row).getByRole('button', { name: locale.groupMore }))
+      for (const item of [locale.updateSkipVersion, locale.updateRemindLater]) {
+        expect(await screen.findByRole('menuitem', { name: item })).toBeTruthy()
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

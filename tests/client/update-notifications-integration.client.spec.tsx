@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /** Real page consumers must retire offers when the host invalidates its source context. */
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MarketSection, resetHostCompatibilityCache, resetThemePreviewCache } from '../../src/client/MarketSection.tsx'
 import { SettingsCard } from '../../src/client/SettingsCard.tsx'
@@ -43,6 +43,7 @@ beforeEach(async () => {
     enabled: true, intervalHours: 6, checking: false, checkedAt: 100, lastSuccessAt: 100,
     nextCheckAt: 200, stale: false, error: null, boot: 'boot-1',
     updateExempt: [], disabled: [], blocked: [],
+    updateSkips: [],
     updates: {
       dshmarket: { kind: 'npm', current: '1.0.0', latest: '1.1.0', eligibleVersion: '1.1.0', updateAvailable: true },
       'dsh-loop': { kind: 'npm', current: '1.0.0', latest: '1.2.0', eligibleVersion: '1.2.0', updateAvailable: true },
@@ -311,4 +312,138 @@ describe('update notification page integration', () => {
     await screen.findByRole('button', { name: 'Update v1.5.0' })
   })
 
+})
+
+/** The installed row's ··· menu, found by walking up from its name. */
+async function openInstalledRowMenu(name: string) {
+  let row: HTMLElement | null = (await screen.findAllByText(name)).at(-1) ?? null
+  while (row !== null && within(row).queryByRole('button', { name: en.groupMore }) === null) row = row.parentElement
+  fireEvent.click(within(row!).getByRole('button', { name: en.groupMore }))
+}
+
+describe('muting one release from the installed card', () => {
+  /** A host that applies the mute to its snapshot, the way the real route does. */
+  function simulateMuteStore(): void {
+    const original = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation((input, options) => {
+      if (String(input) !== '/dsh-market/update-skip') return original(input, options)
+      const body = JSON.parse(String(options?.body)) as { name: string; version: string; days?: number; action?: string }
+      const rest = current.updateSkips.filter(skip => skip.name !== body.name || skip.version !== body.version)
+      current = body.action === 'clear'
+        ? { ...current, updateSkips: rest }
+        : {
+            ...current,
+            updateSkips: [...rest, {
+              name: body.name, version: body.version,
+              until: body.days === undefined ? null : Date.now() + body.days * 86_400_000,
+            }],
+          }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, updateSkips: current.updateSkips })))
+    })
+  }
+  const openInstalled = async () => {
+    render(<MarketSection {...props} />)
+    fireEvent.click(await screen.findByRole('button', { name: /Installed/ }))
+    await screen.findByRole('button', { name: 'Update v1.2.0' })
+  }
+
+  it('takes the reminder away, shows what was muted, and brings it back', async () => {
+    simulateMuteStore()
+    await openInstalled()
+    await openInstalledRowMenu('dsh-loop')
+    fireEvent.click(await screen.findByRole('menuitem', { name: en.updateSkipVersion }))
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls).toContainEqual(['/dsh-market/update-skip',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ name: 'dsh-loop', version: '1.2.0' }) })]))
+    // The reminder goes quiet, the action stays: saying "not this build" is not
+    // disabling the update, the same line the saved "no reminders" list draws (#728).
+    await screen.findByText(en.updateSkipMark.replace('{0}', '1.2.0'))
+    expect(screen.getByRole('button', { name: 'Update v1.2.0' })).toBeTruthy()
+    await screen.findByText(en.updateSkipVersionDone.replace('{0}', '1.2.0'))
+    fireEvent.click(screen.getByRole('button', { name: en.updateSkipUndo }))
+    await waitFor(() => expect(screen.queryByText(en.updateSkipMark.replace('{0}', '1.2.0'))).toBeNull())
+    expect(current.updateSkips).toEqual([])
+  })
+
+  it('takes the muted build out of the batch count and puts it back', async () => {
+    // `Update all (N)` is the one place a mute has to reach beyond the reminder:
+    // a batch run would otherwise install the exact release the user just said
+    // no to, and the count is what they read before pressing it. The row keeps
+    // its own button (above), so this is about the ask, not about the ability.
+    simulateMuteStore()
+    await openInstalled()
+    expect(screen.getByRole('button', { name: new RegExp(`^${en.updateAll}`) })).toBeTruthy()
+    await openInstalledRowMenu('dsh-loop')
+    fireEvent.click(await screen.findByRole('menuitem', { name: en.updateSkipVersion }))
+    await screen.findByText(en.updateSkipMark.replace('{0}', '1.2.0'))
+    expect(screen.queryByRole('button', { name: new RegExp(`^${en.updateAll}`) })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: en.updateSkipUndo }))
+    await waitFor(() => expect(screen.queryByText(en.updateSkipMark.replace('{0}', '1.2.0'))).toBeNull())
+    expect(screen.getByRole('button', { name: new RegExp(`^${en.updateAll}`) })).toBeTruthy()
+  })
+
+  it('mutes only that build: a newer release is announced again', async () => {
+    simulateMuteStore()
+    await openInstalled()
+    await openInstalledRowMenu('dsh-loop')
+    fireEvent.click(await screen.findByRole('menuitem', { name: en.updateRemindLater }))
+    await waitFor(() => expect(current.updateSkips).toEqual([
+      { name: 'dsh-loop', version: '1.2.0', until: expect.any(Number) }]))
+    await screen.findByText(en.updateSkipMark.replace('{0}', '1.2.0'))
+
+    current = { ...current, checkedAt: 102, updates: {
+      ...current.updates,
+      'dsh-loop': { ...current.updates['dsh-loop']!, latest: '1.3.0', eligibleVersion: '1.3.0' },
+    } }
+    await act(async () => { await updateNotifications.refreshAfterChange() })
+    await screen.findByRole('button', { name: 'Update v1.3.0' })
+  })
+
+  it('says the mute did not land and leaves the reminder where it was', async () => {
+    const original = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation((input, options) => String(input) === '/dsh-market/update-skip'
+      ? Promise.resolve(new Response(JSON.stringify({ ok: false, error: 'The registry is offline.' }), { status: 200 }))
+      : original(input, options))
+    await openInstalled()
+    await openInstalledRowMenu('dsh-loop')
+    fireEvent.click(await screen.findByRole('menuitem', { name: en.updateSkipVersion }))
+    await screen.findByText('The registry is offline.')
+    expect(screen.getByRole('button', { name: 'Update v1.2.0' })).toBeTruthy()
+    expect(current.updateSkips).toEqual([])
+  })
+
+  it('reaches the release list from the installed row and names a walk back', async () => {
+    // One seam test for the whole path a user takes: the row menu offers a way
+    // to the dialog (not a second control), the dialog opens the section, the
+    // list comes from `find-compatible`, and picking a release OLDER than the
+    // installed 1.0.0 changes the confirm verb — the moment where a wrong click
+    // would cost the fixes between 0.9.0 and 1.0.0.
+    const original = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation((input, options) => String(input) !== '/dsh-market/find-compatible'
+      ? original(input, options)
+      : Promise.resolve(new Response(JSON.stringify({
+          versions: [
+            { version: '1.2.0', published: '2026-06-01T00:00:00.000Z', newest: true },
+            { version: '1.0.0', published: '2026-03-01T00:00:00.000Z', newest: false },
+            { version: '0.9.0', published: '2026-01-01T00:00:00.000Z', newest: false },
+          ],
+          reason: null, pinned: null, truncated: false, limit: 200,
+        }), { status: 200 })))
+    render(<MarketSection {...props} />)
+    fireEvent.click(await screen.findByRole('button', { name: /Installed/ }))
+    await screen.findByRole('button', { name: 'Update v1.2.0' })
+    await openInstalledRowMenu('dsh-loop')
+    fireEvent.click(await screen.findByRole('menuitem', { name: en.switchVersion }))
+    fireEvent.click(await screen.findByRole('button', { name: en.switchVersion }))
+    await screen.findByRole('button', { name: en.switchVersionTitle })
+    const field = await screen.findByRole('combobox', { name: en.installVersion })
+    await screen.findByRole('option', { name: /0\.9\.0/ })
+    // The release already installed is stated, not guessed at from a tick.
+    expect(screen.getByText(en.switchVersionCurrent.replace('{0}', '1.0.0'))).toBeTruthy()
+    fireEvent.click(field)
+    fireEvent.change(field, { target: { value: '0.9.0' } })
+    fireEvent.click(await screen.findByRole('option', { name: /0\.9\.0/ }))
+    await screen.findByText(en.switchVersionDowngrade.replace('{0}', '0.9.0').replace('{1}', '1.0.0'))
+    expect(screen.getByRole('button', { name: en.switchVersionDowngradeConfirm.replace('{0}', '0.9.0') })).toBeTruthy()
+  })
 })
